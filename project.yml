@@ -120,6 +120,6 @@ targets:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.perryraskin.hermes.voice.watchkitapp.complication
+        PRODUCT_BUNDLE_IDENTIFIER: com.perryraskin.hermes.voice.watchkitapp.talkface75c3
         MARKETING_VERSION: 1.0
         SKIP_INSTALL: YES
