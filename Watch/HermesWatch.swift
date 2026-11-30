@@ -74,7 +74,12 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
             Task { @MainActor in
                 guard let self, self.id == session else { return }
                 self.pending.append(bytes)
-                if self.pending.count > 64000 { self.finish("Hermes server connection too slow."); return }
+                let bytesPerSecond = Int(rate) * MemoryLayout<Int16>.size
+                let bufferLimit = 8 * bytesPerSecond
+                if self.pending.count > bufferLimit {
+                    self.pending.removeFirst(self.pending.count - bufferLimit)
+                    self.status = "Audio delayed. Some speech was skipped."
+                }
                 self.flush()
             }
         }
@@ -83,7 +88,7 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
 
     @MainActor private func flush() {
         guard !sending, pending.count >= 4800 else { return }
-        let count = min(24000, pending.count)
+        let count = min(Int(inputRate) * MemoryLayout<Int16>.size * 2, pending.count)
         let bytes = Data(pending.prefix(count))
         pending.removeFirst(count)
         guard var request = endpoint else { return }
