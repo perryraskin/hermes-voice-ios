@@ -71,6 +71,29 @@ async def capabilities(request):
     if c.get('ELEVENLABS_KEY'): providers.append('elevenlabs')
     return web.json_response({'profile':'voice','protocol':1,'voice_providers':providers,'fish_available':'fish_live3' in providers,'ready':bool(providers) and all(c.get(k) for k in ('HERMES_URL','HERMES_KEY'))})
 
+async def watch_turn(request):
+    payload = await request.json()
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest()
+    text = payload.get('text')
+    try:
+        conversation = uuid.UUID(payload.get('conversation', ''))
+    except (ValueError, AttributeError, TypeError):
+        raise web.HTTPBadRequest()
+    if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+        raise web.HTTPBadRequest()
+    config = request.app['config']
+    headers = {'Authorization': 'Bearer ' + config['HERMES_KEY'],
+               'X-Hermes-Session-Id': 'watch-' + str(conversation)}
+    async with ClientSession(timeout=ClientTimeout(total=90)) as http:
+        async with http.post(config['HERMES_URL'].rstrip('/') + '/chat/completions',
+                             headers=headers, json={'model': 'hermes-agent',
+                             'messages': [{'role': 'user', 'content': text}]}) as response:
+            response.raise_for_status()
+            result = await response.json()
+    return web.json_response({'reply': result['choices'][0]['message']['content']},
+                             headers={'Cache-Control': 'no-store'})
+
 async def stream(request):
     c=request.app['config']; incoming=request.query.get('call_id'); context=None
     if not c.get('ELEVENLABS_KEY'): raise web.HTTPServiceUnavailable(text='ElevenLabs voice is not configured')
@@ -209,6 +232,7 @@ def create_app(config=None):
     attention.install(app,app['config'])
     fish_trial.install(app,app['config'])
     returns.install(app,app['config'])
+    app.router.add_post('/v1/watch/turn', watch_turn)
     app.router.add_get('/pair/{code}',pair_page); app.router.add_post('/v1/pair',pair_device); app.router.add_get('/v1/capabilities',capabilities); app.router.add_get('/v1/stream',stream)
     return app
 if __name__=='__main__': web.run_app(create_app(),host='127.0.0.1',port=int(os.environ.get('PORT','12322')),access_log=None)
