@@ -101,6 +101,9 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
     async def create_session(self,request):
         if not self.ready:raise web.HTTPServiceUnavailable(text='Fish voice is not configured')
         data=await request.json() if request.can_read_body else {}
+        return await self.open_session(request, data)
+
+    async def open_session(self, request, data):
         voice_id = data.get('voice_id')
         if voice_id is not None and not valid_voice_id(voice_id):
             raise web.HTTPBadRequest(text='Invalid Fish voice ID')
@@ -146,7 +149,9 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             raise
 
     async def end_session(self,request):
-        fish=request.match_info['session']
+        return await self.close_session(request, request.match_info['session'])
+
+    async def close_session(self, request, fish):
         row=self.db.execute('SELECT id,native_id,call_id FROM fish_sessions WHERE fish_id=?',(fish,)).fetchone()
         if not row:raise web.HTTPNotFound()
         self.db.execute('UPDATE fish_sessions SET ended=1 WHERE fish_id=?',(fish,));self.db.commit()
@@ -285,6 +290,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
 
 def install(app,config):
     trial=FishTrial(config);app['fish_trial']=trial
+    from watch_fish import stream as watch_stream
+    app.router.add_get('/v1/watch/fish/stream',watch_stream)
     app.router.add_get('/v1/fish/voices', trial.voices)
     app.router.add_post('/v1/fish/sessions',trial.create_session)
     app.router.add_post('/v1/fish/observation',trial.observation)
