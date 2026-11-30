@@ -232,6 +232,8 @@ def create_app(config=None):
     attention.install(app,app['config'])
     fish_trial.install(app,app['config'])
     returns.install(app,app['config'])
+    import watch_http
+    watch_http.install(app)
     app.router.add_post('/v1/watch/turn', watch_turn)
     app.router.add_get('/pair/{code}',pair_page); app.router.add_post('/v1/pair',pair_device); app.router.add_get('/v1/capabilities',capabilities); app.router.add_get('/v1/stream',stream)
     return app

@@ -11,7 +11,8 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
     private let playback = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
     private var pending = Data()
     private var sending = false
-    private var revision = 0
+    private var endpoint: URLRequest?
+    private var inputRate = 16000.0
 
     override init() {
         super.init()
@@ -35,9 +36,12 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
                 let route = AVAudioSession.sharedInstance()
                 try route.setCategory(.playAndRecord, mode: .voiceChat)
                 try route.setActive(true)
+                try await connect(session)
+                guard id == session else { return }
                 try prepareAudio(session)
-                exchange("start", bytes: Data())
-            } catch { finish("Watch audio unavailable: " + error.localizedDescription) }
+                status = "Connecting…"
+
+            } catch { if id == session { finish(error.localizedDescription) } }
         }
     }
 
@@ -51,10 +55,11 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
         let input = engine.inputNode
         try input.setVoiceProcessingEnabled(true)
         let format = input.outputFormat(forBus: 0)
-        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+        let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: inputRate, channels: 1, interleaved: true)!
         guard let converter = AVAudioConverter(from: format, to: target) else { throw URLError(.cannotDecodeContentData) }
+        let rate = inputRate
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / format.sampleRate) + 32
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * rate / format.sampleRate) + 32
             guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
             var fed = false
             var error: NSError?
@@ -69,7 +74,7 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
             Task { @MainActor in
                 guard let self, self.id == session else { return }
                 self.pending.append(bytes)
-                if self.pending.count > 64000 { self.finish("Phone connection too slow."); return }
+                if self.pending.count > 64000 { self.finish("Hermes server connection too slow."); return }
                 self.flush()
             }
         }
@@ -81,30 +86,66 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
         let count = min(24000, pending.count)
         let bytes = Data(pending.prefix(count))
         pending.removeFirst(count)
-        exchange("stream", bytes: bytes)
-    }
-
-    @MainActor private func exchange(_ operation: String, bytes: Data) {
+        guard var request = endpoint else { return }
         sending = true
         let session = id
-        WCSession.default.sendMessage(["live": operation, "id": session, "mic": bytes]) { reply in
-            Task { @MainActor in
-                guard self.id == session else { return }
-                self.sending = false
-                if let error = reply["error"] as? String { self.finish(error); return }
-                if let revision = reply["revision"] as? Int, revision != self.revision {
-                    self.player?.stop()
-                    self.revision = revision
+        request.httpBody = bytes
+        Task {
+            do {
+                let data = try await response(request)
+                guard id == session else { return }
+                let events = try JSONDecoder().decode([Event].self, from: data)
+                for event in events {
+                    switch event.type {
+                    case "ready", "done": status = "Listening"
+                    case "committed": status = "Thinking…"
+                    case "interrupted": player?.stop(); status = "Listening"
+                    case "pcm_audio": if let bytes = event.audio { play(bytes) }
+                    case "error": finish("Hermes ended the connection."); return
+                    default: break
+                    }
                 }
-                self.status = reply["state"] as? String ?? "Listening"
-                if let audio = reply["audio"] as? Data, !audio.isEmpty { self.play(audio) }
-                self.flush()
-            }
-        } errorHandler: { error in
-            Task { @MainActor in
-                if self.id == session { self.finish(error.localizedDescription) }
-            }
+                sending = false
+                flush()
+            } catch { if id == session { finish(error.localizedDescription) } }
         }
+    }
+
+    private struct Event: Decodable { let type: String; let audio: Data? }
+    private func response(_ request: URLRequest) async throws -> Data {
+        let (data, reply) = try await URLSession.shared.data(for: request)
+        guard (reply as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
+    @MainActor private func connect(_ session: String) async throws {
+        let settings = WCSession.default.receivedApplicationContext
+        guard let host = settings["host"] as? String, let url = URL(string: host),
+              url.scheme == "https", url.host?.hasSuffix(".ts.net") == true,
+              let token = settings["token"] as? String, !token.isEmpty else {
+            throw NSError(domain: "Hermes", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open Hermes on iPhone once to sync your pairing."])
+        }
+        var request = URLRequest(url: url.appendingPathComponent("v1/watch/live"), timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let provider = settings["provider"] as? String ?? "fish_live3"
+        inputRate = provider == "gpt_live" ? 24000 : 16000
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["provider": provider, "voice": settings["voice"] as? String ?? ""])
+        let data = try await response(request)
+        let result = try JSONDecoder().decode([String: String].self, from: data)
+        guard let key = result["id"] else { throw URLError(.badServerResponse) }
+        request.url = request.url?.appendingPathComponent(key)
+        request.httpBody = nil
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        guard id == session else { disconnect(request); return }
+        endpoint = request
+    }
+
+    private func disconnect(_ endpoint: URLRequest) {
+        var request = endpoint
+        request.httpMethod = "DELETE"
+        URLSession.shared.dataTask(with: request).resume()
     }
 
     @MainActor private func play(_ bytes: Data) {
@@ -124,7 +165,8 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
 
     @MainActor func finish(_ message: String = "") {
         guard active else { return }
-        WCSession.default.sendMessage(["live": "end", "id": id], replyHandler: { _ in }, errorHandler: { _ in })
+        if let endpoint { disconnect(endpoint) }
+        endpoint = nil
         id = UUID().uuidString
         active = false
         player?.stop()
@@ -135,7 +177,6 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
         try? AVAudioSession.sharedInstance().setActive(false)
         pending.removeAll()
         sending = false
-        revision = 0
         status = message
     }
 

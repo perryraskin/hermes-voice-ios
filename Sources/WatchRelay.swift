@@ -6,8 +6,26 @@ final class WatchRelay: NSObject, WCSessionDelegate {
 
     private let live = WatchLiveBridge()
 
+    private var observer: NSObjectProtocol?
+
+    private func publishSettings() {
+        let defaults = UserDefaults.standard
+        let settings = ["host": defaults.string(forKey: "host") ?? "",
+                        "token": CredentialStore.read(),
+                        "provider": defaults.string(forKey: VoiceProvider.preferenceKey) ?? VoiceProvider.preferred.rawValue,
+                        "voice": defaults.string(forKey: FishVoice.preferenceKey) ?? ""]
+        let session = WCSession.default
+        if session.activationState == .activated, session.isWatchAppInstalled,
+           session.applicationContext as? [String: String] != settings {
+            try? session.updateApplicationContext(settings)
+        }
+    }
+
+    func sessionWatchStateDidChange(_ session: WCSession) { publishSettings() }
+
     func activate() {
         guard WCSession.isSupported() else { return }
+        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.publishSettings() }
         WCSession.default.delegate = self
         WCSession.default.activate()
     }
@@ -42,7 +60,7 @@ final class WatchRelay: NSObject, WCSessionDelegate {
         }
     }
 
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) { publishSettings() }
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 }
