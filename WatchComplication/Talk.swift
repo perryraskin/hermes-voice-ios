@@ -11,10 +11,27 @@ struct Provider: TimelineProvider {
     }
 }
 
+private struct TalkIcon: View {
+    @Environment(\.widgetFamily) private var family
+
+    var body: some View {
+        if family == .accessoryCircular {
+            Image(systemName: "waveform")
+                .resizable()
+                .scaledToFit()
+                .padding(5)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("Talk to Hermes")
+        } else {
+            Label("Hermes", systemImage: "waveform")
+        }
+    }
+}
+
 @main struct TalkComplication: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "HermesTalk", provider: Provider()) { _ in
-            Label("Hermes", systemImage: "waveform")
+            TalkIcon()
                 .containerBackground(.clear, for: .widget)
                 .widgetURL(URL(string: "hermeswatch://talk"))
         }
