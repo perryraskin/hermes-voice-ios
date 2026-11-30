@@ -4,6 +4,8 @@ import WatchConnectivity
 final class WatchRelay: NSObject, WCSessionDelegate {
     static let shared = WatchRelay()
 
+    private let live = WatchLiveBridge()
+
     func activate() {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
@@ -13,6 +15,10 @@ final class WatchRelay: NSObject, WCSessionDelegate {
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
         Task { @MainActor in
+            if let operation = message["live"] as? String {
+                replyHandler(await live.exchange(operation, message: message))
+                return
+            }
             do {
                 let voice = SharedRuntime.session
                 guard !voice.token.isEmpty else {
