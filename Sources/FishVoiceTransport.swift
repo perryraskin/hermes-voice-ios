@@ -7,6 +7,7 @@ struct FishSessionToken:Decodable {
     let transport:String
     let livekit_url:String
     let token:String
+    let navigation_version:Int?
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
@@ -16,9 +17,10 @@ struct FishSessionToken:Decodable {
     private let credential:String
     private var token:FishSessionToken?
     private var closed=false
+    private var navigationSilenced=false
     private var meter:Timer?
     private var resultTask:Task<Void,Never>?
-    private var deliveredResults=Set<String>()
+    private let resultDelivery = NavigationResultDelivery()
     private var lastUserSpeech=Date.distantPast
     private var muteChanging=false
     private var connectionReady=false
@@ -34,6 +36,7 @@ struct FishSessionToken:Decodable {
         var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions"));request.httpMethod="POST";request.timeoutInterval=25;request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")
         var body: [String: String] = [:]
         body["call_id"] = session?.attentionCallID
+        if session?.attentionCallID == nil { body["navigation_version"] = "1" }
         if let voice = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voice.isEmpty {
             body["voice_id"] = voice
         }
@@ -52,6 +55,8 @@ struct FishSessionToken:Decodable {
                 text+=chunk
                 await self?.transcript(id:id,identity:identity,text:text)
             }
+            await self?.finalTranscript(id:id,identity:identity,text:text,
+                                        isFinal:reader.info.attributes["lk.transcription_final"] == "true")
         }
         try await room.connect(url:token.livekit_url,token:token.token)
         guard !closed else { await room.disconnect();return }
@@ -77,7 +82,8 @@ struct FishSessionToken:Decodable {
     }
     func activateAudio() throws {
         guard !closed else { return }
-        try Self.configureAudio(systemManaged:systemManaged,active:true)
+        if navigationSilenced { try AudioManager.shared.setEngineAvailability(.none) }
+        else { try Self.configureAudio(systemManaged:systemManaged,active:true) }
         guard connectionReady,!microphoneStarting else { return };microphoneStarting=true
         Task {
             defer { microphoneStarting=false }
@@ -89,9 +95,44 @@ struct FishSessionToken:Decodable {
             }
         }
     }
+    func silenceForNavigation() -> Bool {
+        guard !closed else { return false }
+        do {
+            try AudioManager.shared.setEngineAvailability(.none)
+            navigationSilenced=true
+            return true
+        } catch { session?.error="Could not pause voice audio. End the conversation and try again."; return false }
+    }
+    func resumeAfterNavigation() {
+        guard navigationSilenced, !closed else { return }
+        do {
+            try Self.configureAudio(systemManaged:systemManaged,active:session?.audioActivated == true)
+            navigationSilenced=false
+            session?.state = .listening
+        } catch { session?.error="Could not resume voice audio. End and restart the conversation." }
+    }
+    func endForNavigation() async {
+        guard !closed else { return }
+        closed=true; resultTask?.cancel(); resultTask=nil; meter?.invalidate(); meter=nil
+        await NavigationAudioCoordinator.teardown(disconnect: { await self.room.disconnect() }, quiesce: {
+            if Self.currentAudioOwner==self.audioOwner {
+                Self.currentAudioOwner=nil
+                try? AudioManager.shared.setEngineAvailability(.none)
+                AudioManager.shared.audioSession.isAutomaticConfigurationEnabled=true
+            }
+        }, closeRemote: { if let token = self.token { await self.closeRemote(token) } })
+    }
+
     func deactivateAudio() {
         guard systemManaged,!closed else { return }
         try? Self.configureAudio(systemManaged:true,active:false)
+    }
+    static func acceptsNavigationFinal(isFinal: Bool, isOwner: Bool, version: Int?) -> Bool {
+        VoiceProvider.fish.supportsSpokenNavigation && isFinal && isOwner && version == 1
+    }
+    private func finalTranscript(id:String,identity:Participant.Identity,text:String,isFinal:Bool) {
+        guard !closed, !navigationSilenced, session?.navigation.prompting != true, Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:identity == room.localParticipant.identity,version:token?.navigation_version) else { return }
+        session?.receiveNavigationTranscript(id:"fish:" + id,text:text)
     }
     private func transcript(id:String,identity:Participant.Identity,text:String) {
         guard !closed else { return }
@@ -99,7 +140,7 @@ struct FishSessionToken:Decodable {
         session?.receiveFishTranscript(id:id,role:identity==room.localParticipant.identity ? "You":"Hermes",text:text)
     }
     private func updateState(_ state:String?) {
-        guard !closed else { return }
+        guard !closed, !navigationSilenced else { return }
         switch state {
         case "speaking":session?.state = .speaking
         case "thinking":session?.state = .thinking
@@ -138,9 +179,8 @@ struct FishSessionToken:Decodable {
                     if results.pending || !results.ready.isEmpty {
                         try await self.room.localParticipant.publish(data:Data("{\"type\":\"user.activity\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
                     }
-                    guard self.session?.state == .listening,Date().timeIntervalSince(self.lastUserSpeech)>2 else { continue }
-                    if let marker=results.ready.first(where:{!self.deliveredResults.contains($0)}) {
-                        self.deliveredResults.insert(marker) // Never replay an uncertain send.
+                    if let marker = self.resultDelivery.take(results.ready, suspended: self.navigationSilenced,
+                        listening: self.session?.state == .listening, quiet: Date().timeIntervalSince(self.lastUserSpeech)>2) {
                         let payload=try JSONSerialization.data(withJSONObject:["type":"user.message","text":marker,"audio":true])
                         try await self.room.localParticipant.publish(data:payload,options:DataPublishOptions(topic:"client-event",reliable:true))
                     }
@@ -185,5 +225,17 @@ struct FishSessionToken:Decodable {
             if kind=="session.ended" { session?.end() }
             if kind=="error" { session?.error="Fish reported a voice connection error." }
         }
+    }
+}
+
+/// Claim only when audible. A paused poll leaves the server's ready marker
+/// untouched; once sent, retain the existing no-replay-on-uncertainty policy.
+@MainActor final class NavigationResultDelivery {
+    private var delivered = Set<String>()
+    func take(_ ready: [String], suspended: Bool, listening: Bool, quiet: Bool) -> String? {
+        guard !suspended, listening, quiet,
+              let marker = ready.first(where: { !delivered.contains($0) }) else { return nil }
+        delivered.insert(marker)
+        return marker
     }
 }

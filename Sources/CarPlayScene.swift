@@ -50,6 +50,7 @@ struct CarPlaySnapshot: Equatable {
     }
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
+        NavigationMaps.scene=scene
         interface=interfaceController
         changes=SharedRuntime.session.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
@@ -157,6 +158,7 @@ struct CarPlaySnapshot: Equatable {
     }
 
     func templateApplicationScene(_ scene:CPTemplateApplicationScene,didDisconnect interfaceController:CPInterfaceController) {
+        if NavigationMaps.scene === scene { NavigationMaps.scene=nil }
         changes=nil;template=nil;interface=nil;presented=false;lastSnapshot=nil
         // A display disconnect must not tear down a CallKit call on the phone.
     }

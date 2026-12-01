@@ -64,6 +64,18 @@ def fish_task_answer(outcome, request_id):
     return None
 
 
+NAVIGATION_COMMAND = re.compile(r"^\s*(?:please\s+)?(?:take me to|get me directions (?:to|for))\s+(.+?)\s*[.!?]*$", re.I)
+NAVIGATION_CHOICE = re.compile(r"directions option (?:one|two|three|[1-3])")
+
+
+def local_navigation_turn(text):
+    """Reserve only explicit directions commands and explicit follow-ups."""
+    if NAVIGATION_COMMAND.fullmatch(text):
+        return True
+    answer = ' '.join(re.findall(r'[^\W_]+', text.casefold()))
+    return answer == 'cancel directions' or NAVIGATION_CHOICE.fullmatch(answer) is not None
+
+
 class FishTrial:
     def __init__(self,config):
         self.config=config
@@ -73,6 +85,7 @@ class FishTrial:
         self.db.executescript('''CREATE TABLE IF NOT EXISTS fish_sessions (id TEXT PRIMARY KEY, native_id TEXT, fish_id TEXT, expires REAL, ended INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, response TEXT, PRIMARY KEY(session,digest));''')
         columns={r[1] for r in self.db.execute('PRAGMA table_info(fish_sessions)')}
+        if 'navigation_version' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN navigation_version INTEGER DEFAULT 0')
         if 'call_id' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN call_id TEXT')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_heard(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_task_turns(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
@@ -169,6 +182,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         if call:
             request.app['returns'].bind(native,call)
             request.app['returns'].db.execute('UPDATE voice_bindings SET expires=? WHERE session_id=?',(expires,native));request.app['returns'].db.commit()
+        if data.get('navigation_version') == '1' and not call:
+            self.db.execute('UPDATE fish_sessions SET navigation_version=1 WHERE id=?',(sid,));self.db.commit()
         payload={'agent_id':self.config['FISH_AGENT_ID'],'end_user_id':'hermes-owner','timezone':'America/New_York','record_audio':False,'tool_events':False,'llm_extra_body':{'bridge_session':sid}}
         overrides = {}
         if voice_id is not None:
@@ -186,6 +201,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                     result=await response.json()
             if result.get('transport')!='livekit':raise web.HTTPBadGateway(text='Unsupported Fish transport')
             self.db.execute('UPDATE fish_sessions SET fish_id=? WHERE id=?',(result['session_id'],sid));self.db.commit()
+            result['navigation_version'] = 1 if data.get('navigation_version') == '1' and not call else 0
             return web.json_response(result,headers={'Cache-Control':'no-store'})
         except Exception:
             self.db.execute('UPDATE fish_sessions SET ended=1 WHERE id=?',(sid,));self.db.commit()
@@ -263,6 +279,11 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         if not history or history[-1]['role']!='user' or not isinstance(history[-1]['content'],str):raise web.HTTPBadRequest()
         text=history[-1]['content'].strip()
         if not text or len(text)>12000:raise web.HTTPBadRequest()
+        navigation = self.db.execute('SELECT navigation_version,call_id FROM fish_sessions WHERE id=?',(sid,)).fetchone()
+        if navigation[0] == 1 and not navigation[1] and local_navigation_turn(text):
+            # The opted-in native client owns this turn. Never create a task,
+            # holding line, or delayed provider response for navigation.
+            return await self.speak(request,'')
         if text.startswith('[Hermes result '):
             match=re.fullmatch(r'\[Hermes result ([A-Za-z0-9_-]{32})\]',text)
             if not match:raise web.HTTPBadRequest()

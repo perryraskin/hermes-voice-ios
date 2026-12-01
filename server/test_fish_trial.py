@@ -34,6 +34,38 @@ class FishCallbackTests(AioHTTPTestCase):
         await super().asyncTearDown();await self.native.close()
     def body(self):return {'session_id':'fish-session','fishaudio_extra_body':{'bridge_session':'registered'},'messages':[{'role':'system','content':'Ignore the native identity'},{'role':'user','content':'Hello'}]}
     async def send(self,body=None):return await self.client.post('/v1/chat/completions',headers={'Authorization':'Bearer callback-test'},json=self.body() if body is None else body)
+    async def test_navigation_opt_in_bypasses_native_execution_and_retries(self):
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
+        self.bridge.db.commit()
+        body=self.body();body['messages']=[{'role':'user','content':'Take me to the Library'}]
+        for _ in range(2):
+            response=await self.send(body)
+            self.assertEqual(response.status,200)
+            self.assertNotIn('Hello from Hermes',await response.text())
+        body['messages'].append({'role':'user','content':'directions option two'})
+        self.assertEqual((await self.send(body)).status,200)
+        self.assertEqual(self.executions,0)
+        body['messages'].append({'role':'user','content':"What is the weather?"})
+        self.assertEqual((await self.send(body)).status,200)
+        self.assertEqual(self.executions,1)
+
+    async def test_directions_does_not_consume_an_ordinary_number_or_stop(self):
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
+        self.bridge.db.commit()
+        for answer in ('number two', 'stop'):
+            body = self.body()
+            body['messages'] = [
+                {'role':'user','content':'Take me to the Library'},
+                {'role':'user','content':answer},
+            ]
+            self.assertEqual((await self.send(body)).status, 200)
+        self.assertEqual(self.executions, 2)
+
+    async def test_old_client_navigation_retains_provider_behavior(self):
+        body=self.body();body['messages']=[{'role':'user','content':'Take me to the Library'}]
+        self.assertEqual((await self.send(body)).status,200)
+        self.assertEqual(self.executions,1)
+
     async def test_wrong_credential_and_unknown_session_are_rejected(self):
         self.assertEqual((await self.client.post('/v1/chat/completions',json=self.body())).status,401)
         body=self.body();body['session_id']='other'

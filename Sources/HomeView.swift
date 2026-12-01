@@ -154,7 +154,7 @@ struct SettingsView: View {
     var body:some View { NavigationStack { Form {
         Section("Private connection") { if !session.error.isEmpty { Text(session.error).font(.footnote).foregroundStyle(.orange) }; TextField("https://your-host.tailnet.ts.net:port",text:$session.host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityLabel("Private host URL"); SecureField("Device credential",text:$session.token).accessibilityLabel("Device credential"); Button("Test connection") { session.save(); Task { await session.testConnection() } }; Label(session.connected ? "Connected to Hermes Voice":"Not connected",systemImage:session.connected ? "checkmark.circle":"network") }
         Section { NavigationLink("Calls & attention") { AttentionSettingsView() } }
-        Section("Voice") { Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
+        Section("Voice") { Text("Spoken directions are available with Fish Audio. GPT Live does not open Maps.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
             Text("Meridian is used for conversations you start. Incoming calls use the existing voice engines.").font(.footnote).foregroundStyle(.secondary)
         }; if voiceProvider == VoiceProvider.fish.rawValue {
             NavigationLink { FishVoicePicker() } label: {

@@ -45,6 +45,45 @@ enum CredentialStore {
 }
 
 @MainActor final class VoiceSession: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    private let navigationSpeech = NavigationSpeech()
+    private let navigationAudio = NavigationAudioCoordinator()
+    lazy var navigation: VoiceNavigation = {
+        let router = VoiceNavigation.live(open: { [weak self] url in
+            let opened = await NavigationMaps.open(url)
+            if !opened { self?.error="Apple Maps could not open driving directions. Please try again." }
+            return opened
+        }) { [weak self] text in
+            guard let self else { return }
+            self.entries.append(.init(role: "Hermes", text: text))
+            await self.navigationAudio.prompt(text)
+        }
+        navigationAudio.silence = { [weak self] in
+            guard let self else { return false }
+            self.stopPlayback()
+            return self.fishTransport?.silenceForNavigation() ?? false
+        }
+        navigationAudio.resume = { [weak self] in self?.fishTransport?.resumeAfterNavigation() }
+        navigationAudio.speak = { [weak self] text, standalone in
+            await self?.navigationSpeech.speak(text, standalone: standalone)
+        }
+        navigationAudio.disconnect = { [weak self] in
+            guard let self, let transport = self.fishTransport else { return }
+            self.navigationSpeech.stop()
+            self.stopPlayback()
+            await transport.endForNavigation()
+            if self.fishTransport === transport { self.end(preserveNavigation: true) }
+        }
+        router.prepare = { [weak self] in self?.navigationAudio.prepare() ?? false }
+        router.finish = { [weak self] in await self?.navigationAudio.finish() }
+        return router
+    }()
+    func receiveNavigationTranscript(id: String, text: String) {
+        guard active, attentionCallID == nil, !usingGPTLive, !navigation.prompting else { return }
+        if !navigation.receive(text, id: id) {
+            navigationSpeech.stop()
+            fishTransport?.resumeAfterNavigation()
+        }
+    }
     var activityIdentifier=UUID()
     var activityStartedAt=Date()
     /// Set when the Live Activity was requested before start(), so its ID is kept.
@@ -193,7 +232,9 @@ enum CredentialStore {
     }
 
     func start() async {
-        guard !active, !starting else { return }; starting=true; defer { starting=false }; let attempt=generation; save(); guard error.isEmpty else { return }
+        guard !active, !starting else { return }
+        navigation.reset(); navigationAudio.cancel(); navigationSpeech.stop()
+        starting=true; defer { starting=false }; let attempt=generation; save(); guard error.isEmpty else { return }
         if activityPrepared { activityPrepared=false } else { activityIdentifier=UUID();activityStartedAt=Date() };state = .connecting; await testConnection(); guard generation == attempt else { return }; guard connected else { state = .failed; return }
         guard await AVAudioApplication.requestRecordPermission() else { error = "Allow microphone access in iPhone Settings."; state = .failed; return }
         guard generation == attempt else { return }
@@ -373,7 +414,8 @@ enum CredentialStore {
         } else { send(["type":muted ? "mute":"unmute"]) }
         completion?(true) }
     func pause() { guard active else { return }; end(); state = .paused }
-    func end() {
+    func end(preserveNavigation: Bool = false) {
+        if !preserveNavigation { navigation.reset(); navigationAudio.cancel() }; navigationSpeech.stop()
         #if DEBUG
         showcaseActive=false
         #endif

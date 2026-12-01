@@ -533,6 +533,37 @@ class GPTLiveTests(AioHTTPTestCase):
                 record.assert_not_called()
                 reply.assert_not_called()
 
+    async def test_navigation_delegation_is_refused_without_lookup_or_task(self):
+        self.app['config']['GPT_LIVE_TASKS_ENABLED'] = True
+        async def live(request):
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            await ws.receive_json(timeout=2)
+            await ws.send_json({'type': 'session.started'})
+            await ws.send_json({'type': 'session.input_transcript.delta', 'end_ms': 50,
+                                'delta': 'Take me to the Library.'})
+            await ws.send_json({'type': 'session.delegation.created', 'offset_ms': 70,
+                                'delegation': {'id': 'assistant-only', 'target': 'client'}})
+            result = await ws.receive_json(timeout=2)
+            self.assertEqual(result['type'], 'session.commentary.append')
+            self.assertIn('Spoken navigation requires Fish Audio', result['content'])
+            await ws.send_json({'type': 'session.closed'})
+            await ws.receive_json(timeout=2)
+            return ws
+
+        upstream = web.Application()
+        upstream.router.add_get('/live', live)
+        async with TestServer(upstream) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(voice_tasks, 'record_with_id') as record, \
+                 patch.object(gpt_live, 'hermes_reply') as reply:
+                async with self.client.ws_connect('/v1/live/stream', headers=self.auth) as ws:
+                    self.assertEqual((await ws.receive_json(timeout=2))['type'], 'ready')
+                    self.assertEqual((await ws.receive_json(timeout=2))['type'], 'live_user_caption')
+                    await ws.receive(timeout=2)
+                record.assert_not_called()
+                reply.assert_not_called()
+
     def test_latest_utterance_excludes_earlier_speech_and_assistant_words(self):
         history = [
             ('user', 0, 800, 'Delete old branches.'),

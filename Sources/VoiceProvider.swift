@@ -6,6 +6,7 @@ enum VoiceProvider:String,CaseIterable,Identifiable {
     case fish="fish_live3" // Preserve the existing preference ID across upgrades.
     case elevenLabs="elevenlabs"
     case gptLive="gpt_live"
+    var supportsSpokenNavigation: Bool { self == .fish }
     var id:String { rawValue }
     var name:String { switch self { case .fish:"Fish Audio";case .elevenLabs:"ElevenLabs";case .gptLive:"GPT Live · Meridian" } }
     static let preferenceKey="voiceProvider"

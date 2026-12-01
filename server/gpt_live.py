@@ -50,7 +50,11 @@ INSTRUCTIONS = (
     'in ordinary conversation, say it cannot be assigned from the conversation. '
     'Keep ordinary answers and clarifying questions free of task status. For a submitted '
     'task, speak its receipt or failure only after the backend provides the outcome. '
-    'Ask the user to clarify if crucial details are missing.'
+    'Ask the user to clarify if crucial details are missing. '
+    'Spoken navigation is unavailable with GPT Live. For a request to take the user '
+    'to a place or get directions, say: Spoken navigation requires Fish Audio. '
+    'Switch to Fish Audio in Settings and ask again. Do not delegate navigation '
+    'or claim to open Maps.'
 )
 
 
@@ -577,6 +581,11 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     await speak(delegation_id, 'Ask the user to repeat or clarify once the current request finishes.')
                     continue
                 last_delegated = latest_user
+                if re.fullmatch(r"\s*(?:please\s+)?(?:take me to|get me directions (?:to|for))\s+.+", transcript, re.I):
+                    # A refusal is safe even for incomplete captions: no lookup,
+                    # task provenance, or Maps operation is derived from deltas.
+                    await speak(delegation_id, 'Spoken navigation requires Fish Audio. Switch to Fish Audio in Settings and ask again.')
+                    continue
                 # GPT Live deltas have no final-turn marker. Conversation may ask
                 # questions but can never create task provenance.
                 context = ('Answer a read-only question in one or two short sentences if clear. If asked to take action, '

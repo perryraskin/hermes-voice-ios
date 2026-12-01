@@ -35,6 +35,8 @@
 	<string>$(HERMES_PRIVATE_HOST)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Hermes connects privately to your Mac over Tailscale for voice conversations and call settings.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Hermes uses your location to find nearby destinations when you ask for directions.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Hermes uses your microphone during conversations you start.</string>
 	<key>NSSupportsLiveActivities</key>
