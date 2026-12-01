@@ -2,11 +2,9 @@ name: HermesVoice
 configs:
   Debug: debug
   Release: release
-  PhonePreview: release
 configFiles:
   Debug: Local.xcconfig
   Release: Local.xcconfig
-  PhonePreview: Local.xcconfig
 options:
   bundleIdPrefix: com.perryraskin
   deploymentTarget:
@@ -65,9 +63,6 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: 1.0
         TARGETED_DEVICE_FAMILY: '1'
-      configs:
-        PhonePreview:
-          CODE_SIGN_ENTITLEMENTS: Phone.entitlements
   HermesVoiceLiveActivity:
     type: app-extension
     platform: iOS

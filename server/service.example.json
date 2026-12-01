@@ -1,8 +1,14 @@
 {
   "DEVICE_TOKEN": "",
   "HERMES_URL": "http://127.0.0.1:8642/p/voice/v1",
+  "VOICE_TASKS_ENABLED": false,
+  "VOICE_DIRECT_T3_ENABLED": false,
+  "VOICE_EXPLICIT_IMESSAGE_ONLY": true,
+  "GPT_LIVE_TASKS_ENABLED": false,
+  "GPT_LIVE_PROGRESS_ENABLED": true,
   "HERMES_KEY": "",
   "ELEVENLABS_KEY": "",
+  "OPENAI_API_KEY": "",
   "VOICE_ID": "iP95p4xoKVk53GoZ742B",
   "PRODUCER_KEYS": {
     "hermes": "",
@@ -14,6 +20,7 @@
   "T3_CLI_PATH": "",
   "VOICE_TOOL_TOKEN": "",
   "FISH_API_KEY": "",
+  "FISH_COMPOSE_TASKS_ENABLED": true,
   "FISH_AGENT_ID": "",
   "FISH_CALLBACK_KEY": "",
   "FISH_CALLBACK_URL": "",

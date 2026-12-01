@@ -7,3 +7,5 @@ After a meaningful change, update affected Markbase docs and add a dated changel
 Documentation updates are tied to meaningful project changes; there is no recurring AI polling task. Keep Markbase's repository status consistent with published commits and distinguish unmerged work. This does not authorize publishing uncommitted work. If Markbase is unavailable, report the failed sync and preserve a private handoff outside the repo.
 
 Run backend checks with `(cd server && ../.venv/bin/python -m unittest discover -v)`. Generate the Xcode project from `project.yml` after copying `Local.xcconfig.example` to ignored `Local.xcconfig`. Preserve the one shared voice session for CallKit, iPhone and CarPlay. Do not modify update-managed Hermes core. Obtain any permission still required for external actions; a call is not itself approval.
+
+For Hermes Voice device updates, run `python3 scripts/package_release.py build /path/to/HermesVoice.ipa` and share the verified export. Check that the hosted install manifest targets the iPhone app and that the hosted IPA matches the verified export.

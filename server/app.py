@@ -5,6 +5,8 @@ from speech import synthesize, stream_dialogue
 import attention
 import returns
 import fish_trial
+import gpt_live
+import voice_tasks
 import logging
 from logging.handlers import RotatingFileHandler
 from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
@@ -69,7 +71,14 @@ async def capabilities(request):
     providers=[]
     if request.app['fish_trial'].ready: providers.append('fish_live3')
     if c.get('ELEVENLABS_KEY'): providers.append('elevenlabs')
-    return web.json_response({'profile':'voice','protocol':1,'voice_providers':providers,'fish_available':'fish_live3' in providers,'ready':bool(providers) and all(c.get(k) for k in ('HERMES_URL','HERMES_KEY'))})
+    if gpt_live.ready(c): providers.append('gpt_live')
+    return web.json_response({
+        'profile': 'voice', 'protocol': 1, 'voice_providers': providers,
+        'fish_available': 'fish_live3' in providers,
+        'gpt_live_task_capture': 'gpt_live' in providers and gpt_live.task_capture_enabled(c),
+        'gpt_live_task_in_flight': bool(request.app['gpt_live_assignment_jobs']),
+        'ready': bool(providers) and all(c.get(k) for k in ('HERMES_URL', 'HERMES_KEY')),
+    })
 
 async def watch_turn(request):
     payload = await request.json()
@@ -109,10 +118,12 @@ async def stream(request):
     async def emit(kind, **fields):
         if not ws.closed: await ws.send_json({'type':kind,**fields})
     async with ClientSession(timeout=ClientTimeout(total=120)) as http:
-        async def reply(text, turn, version):
+        async def reply(text, turn, version, *, owner_speech=False):
             # Serialize native runs: interruption cancels playback, not a possibly executing action.
             async with lock:
                 try:
+                    if owner_speech and not incoming and c.get('ELEVENLABS_TASKS_ENABLED') is True:
+                        text = await asyncio.to_thread(voice_tasks.record, c, session_id, text)
                     started=time.monotonic();first_text=None;first_audio=None
                     voice=c.get('VOICE_ID','iP95p4xoKVk53GoZ742B')
                     async def model_text():
@@ -182,7 +193,7 @@ async def stream(request):
                         elif kind == 'committed_transcript' and text and not muted:
                             if incoming:request.app['returns'].heard(session_id,text)
                             revision+=1; current=str(uuid.uuid4()); await emit('committed',text=text,turn=current)
-                            task=asyncio.create_task(reply(text,current,revision)); tasks.add(task); task.add_done_callback(tasks.discard)
+                            task=asyncio.create_task(reply(text,current,revision,owner_speech=True)); tasks.add(task); task.add_done_callback(tasks.discard)
                         elif kind and ('error' in kind or kind in ('quota_exceeded','auth_error')):
                             await emit('error',text='Speech recognition is unavailable. Check provider access and quota.'); await ws.close()
                     await ws.close()
@@ -223,6 +234,7 @@ async def stream(request):
 
 def create_app(config=None):
     app=web.Application(middlewares=[request_diagnostics,auth],client_max_size=256*1024); app['config']=dict(os.environ if config is None else config)
+    app['gpt_live_assignment_jobs']=set()
     log=logging.getLogger('hermes.voice.requests')
     if not log.handlers:
         directory=Path.home()/'.config/hermes-voice';directory.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -236,5 +248,6 @@ def create_app(config=None):
     watch_http.install(app)
     app.router.add_post('/v1/watch/turn', watch_turn)
     app.router.add_get('/pair/{code}',pair_page); app.router.add_post('/v1/pair',pair_device); app.router.add_get('/v1/capabilities',capabilities); app.router.add_get('/v1/stream',stream)
+    app.router.add_get('/v1/live/stream',gpt_live.stream)
     return app
 if __name__=='__main__': web.run_app(create_app(),host='127.0.0.1',port=int(os.environ.get('PORT','12322')),access_log=None)

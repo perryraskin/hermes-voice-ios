@@ -37,7 +37,15 @@ xcodegen generate
 open HermesVoice.xcodeproj
 ```
 
-The app's existing bundle identifier is `com.perryraskin.hermes.voice`. If you change it, update the Keychain service identifier, URL type, signing settings and APNs topic together. `Release` includes CarPlay and push; `PhonePreview` includes push without the CarPlay entitlement.
+The app's existing bundle identifier is `com.perryraskin.hermes.voice`. If you change it, update the Keychain service identifier, URL type, signing settings and APNs topic together.
+
+Package a device update with Coot:
+
+```sh
+python3 scripts/package_release.py build /path/to/HermesVoice.ipa
+```
+
+This generates the Xcode project, builds `Release`, and checks the exported IPA for the signed CarPlay entitlement, the CarPlay scene, and the signed Watch app and complication. To check an existing IPA, run `python3 scripts/package_release.py verify /path/to/HermesVoice.ipa`. Share the checked IPA and verify that the install manifest targets the iPhone bundle identifier before sending the link.
 
 Simulator build:
 

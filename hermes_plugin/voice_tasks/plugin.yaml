@@ -1,0 +1,3 @@
+name: voice_tasks
+version: 1.7.0
+description: Route verified owner transcripts into the existing Hermes owner conversation.
