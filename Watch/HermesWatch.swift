@@ -13,6 +13,9 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
     private var sending = false
     private var endpoint: URLRequest?
     private var inputRate = 16000.0
+    /// True when the paired iPhone carries the conversation because no direct route answered.
+    private var relayed = false
+    private var revision = 0
 
     override init() {
         super.init()
@@ -40,7 +43,7 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
                 guard id == session else { return }
                 try prepareAudio(session)
                 status = "Connecting…"
-
+                if relayed { exchange("start", bytes: Data()) }
             } catch { if id == session { finish(error.localizedDescription) } }
         }
     }
@@ -88,9 +91,10 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
 
     @MainActor private func flush() {
         guard !sending, pending.count >= 4800 else { return }
-        let count = min(Int(inputRate) * MemoryLayout<Int16>.size * 2, pending.count)
+        let count = min(relayed ? 24000 : Int(inputRate) * MemoryLayout<Int16>.size * 2, pending.count)
         let bytes = Data(pending.prefix(count))
         pending.removeFirst(count)
+        if relayed { exchange("stream", bytes: bytes); return }
         guard var request = endpoint else { return }
         sending = true
         let session = id
@@ -116,6 +120,30 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
         }
     }
 
+    /// The iPhone app is woken in the background to carry audio; it need not be open.
+    @MainActor private func exchange(_ operation: String, bytes: Data) {
+        sending = true
+        let session = id
+        WCSession.default.sendMessage(["live": operation, "id": session, "mic": bytes]) { reply in
+            Task { @MainActor in
+                guard self.id == session else { return }
+                self.sending = false
+                if let error = reply["error"] as? String { self.finish(error); return }
+                if let revision = reply["revision"] as? Int, revision != self.revision {
+                    self.player?.stop()
+                    self.revision = revision
+                }
+                if let audio = reply["audio"] as? Data, !audio.isEmpty { self.play(audio) }
+                else if let state = reply["state"] as? String { self.status = state }
+                self.flush()
+            }
+        } errorHandler: { error in
+            Task { @MainActor in
+                if self.id == session { self.finish("iPhone connection lost. " + error.localizedDescription) }
+            }
+        }
+    }
+
     private struct Event: Decodable { let type: String; let audio: Data? }
     private func response(_ request: URLRequest) async throws -> Data {
         let (data, reply) = try await URLSession.shared.data(for: request)
@@ -123,28 +151,45 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
         return data
     }
 
+    /// The separately published wrist route first, then the private host, then the iPhone.
     @MainActor private func connect(_ session: String) async throws {
         let settings = WCSession.default.receivedApplicationContext
-        guard let host = settings["host"] as? String, let url = URL(string: host),
-              url.scheme == "https", url.host?.hasSuffix(".ts.net") == true,
-              let token = settings["token"] as? String, !token.isEmpty else {
-            throw NSError(domain: "Hermes", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open Hermes on iPhone once to sync your pairing."])
-        }
-        var request = URLRequest(url: url.appendingPathComponent("v1/watch/live"), timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let provider = settings["provider"] as? String ?? "fish_live3"
-        inputRate = provider == "gpt_live" ? 24000 : 16000
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(["provider": provider, "voice": settings["voice"] as? String ?? ""])
-        let data = try await response(request)
-        let result = try JSONDecoder().decode([String: String].self, from: data)
-        guard let key = result["id"] else { throw URLError(.badServerResponse) }
-        request.url = request.url?.appendingPathComponent(key)
-        request.httpBody = nil
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        guard id == session else { disconnect(request); return }
-        endpoint = request
+        var routes: [(URL, String)] = []
+        for (host, token) in [("watchHost", "watchToken"), ("host", "token")] {
+            if let text = settings[host] as? String, let url = URL(string: text),
+               url.scheme == "https", url.host?.hasSuffix(".ts.net") == true,
+               let secret = settings[token] as? String, !secret.isEmpty { routes.append((url, secret)) }
+        }
+        for (url, token) in routes {
+            // A host this network cannot reach must fail quickly so the next route is tried.
+            var request = URLRequest(url: url.appendingPathComponent("v1/watch/live"), timeoutInterval: 6)
+            request.httpMethod = "POST"
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(["provider": provider, "voice": settings["voice"] as? String ?? ""])
+            guard let data = try? await response(request),
+                  let key = (try? JSONDecoder().decode([String: String].self, from: data))?["id"] else {
+                guard id == session else { return }
+                continue
+            }
+            request.url = request.url?.appendingPathComponent(key)
+            request.httpBody = nil
+            request.timeoutInterval = 20
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            guard id == session else { disconnect(request); return }
+            inputRate = provider == "gpt_live" ? 24000 : 16000
+            endpoint = request
+            return
+        }
+        guard WCSession.default.isReachable else {
+            let message = routes.isEmpty ? "Open Hermes on iPhone once to sync your pairing."
+                : "Hermes can't be reached from this network, and your iPhone isn't nearby."
+            throw NSError(domain: "Hermes", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        // The iPhone bridge always receives 16 kHz and resamples for the provider itself.
+        inputRate = 16000
+        relayed = true
     }
 
     private func disconnect(_ endpoint: URLRequest) {
@@ -171,7 +216,10 @@ final class Conversation: NSObject, ObservableObject, WCSessionDelegate {
     @MainActor func finish(_ message: String = "") {
         guard active else { return }
         if let endpoint { disconnect(endpoint) }
+        if relayed { WCSession.default.sendMessage(["live": "end", "id": id], replyHandler: { _ in }, errorHandler: { _ in }) }
         endpoint = nil
+        relayed = false
+        revision = 0
         id = UUID().uuidString
         active = false
         player?.stop()

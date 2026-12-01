@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import WatchConnectivity
 
 final class WatchRelay: NSObject, WCSessionDelegate {
@@ -8,10 +9,46 @@ final class WatchRelay: NSObject, WCSessionDelegate {
 
     private var observer: NSObjectProtocol?
 
+    /// The wrist-only route the host has published, kept so an offline launch doesn't erase it.
+    private static let routeQuery: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                                    kSecAttrService as String: "com.perryraskin.hermes.voice",
+                                                    kSecAttrAccount as String: "watch-route"]
+
+    private static func storedRoute() -> [String: String] {
+        var query = routeQuery
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+
+    /// Only a definite answer from the host replaces the stored route; a failed request changes nothing.
+    @MainActor private func refreshRoute() async {
+        let voice = SharedRuntime.session
+        guard !voice.token.isEmpty, let host = try? voice.baseURL() else { return }
+        var request = URLRequest(url: host.appendingPathComponent("v1/watch/route"))
+        request.setValue("Bearer " + voice.token, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await PrivateHTTP.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let route = try? JSONDecoder().decode([String: String].self, from: data),
+              route != Self.storedRoute() else { return }
+        SecItemDelete(Self.routeQuery as CFDictionary)
+        if !route.isEmpty, let value = try? JSONEncoder().encode(route) {
+            var item = Self.routeQuery
+            item[kSecValueData as String] = value
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(item as CFDictionary, nil)
+        }
+        publishSettings()
+    }
+
     private func publishSettings() {
         let defaults = UserDefaults.standard
+        let route = Self.storedRoute()
         let settings = ["host": defaults.string(forKey: "host") ?? "",
                         "token": CredentialStore.read(),
+                        "watchHost": route["host"] ?? "",
+                        "watchToken": route["token"] ?? "",
                         "provider": defaults.string(forKey: VoiceProvider.preferenceKey) ?? VoiceProvider.preferred.rawValue,
                         "voice": defaults.string(forKey: FishVoice.preferenceKey) ?? ""]
         let session = WCSession.default
@@ -60,7 +97,10 @@ final class WatchRelay: NSObject, WCSessionDelegate {
         }
     }
 
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) { publishSettings() }
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        publishSettings()
+        Task { @MainActor in await self.refreshRoute() }
+    }
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 }
