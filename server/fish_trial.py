@@ -89,6 +89,7 @@ NAVIGATION_MATCH = (
     '{"ask":[<up to three candidate numbers>]} only when the plausible candidates are different places, '
     'not branches of one organization, and the request does not tell them apart.'
 )
+NAVIGATION_CANDIDATES = 50  # told to the app at session start; apps of older hosts send 12
 NAVIGATION_UNDELIVERED = "I couldn't reach your phone to start directions. Please ask again."
 
 
@@ -169,6 +170,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_options(session TEXT PRIMARY KEY,options TEXT,expires REAL)')
         # The last place check of each session: what the phone found and what was chosen. No coordinates.
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_matches(session TEXT PRIMARY KEY,at REAL,query TEXT,candidates TEXT,verdict TEXT)')
+        self.db.execute('DELETE FROM fish_navigation_matches WHERE at<?',(time.time()-7*86400,))
         self.db.commit()
         self.runs={};self.created=[];self.session_locks={};self.intents={}
         self.last_holding_lines = {}
@@ -282,6 +284,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             if result.get('transport')!='livekit':raise web.HTTPBadGateway(text='Unsupported Fish transport')
             self.db.execute('UPDATE fish_sessions SET fish_id=? WHERE id=?',(result['session_id'],sid));self.db.commit()
             result['navigation_version'] = 1 if data.get('navigation_version') == '1' and not call else 0
+            result['navigation_candidates'] = NAVIGATION_CANDIDATES
             return web.json_response(result,headers={'Cache-Control':'no-store'})
         except Exception:
             self.db.execute('UPDATE fish_sessions SET ended=1 WHERE id=?',(sid,));self.db.commit()
@@ -419,7 +422,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         data=await request.json()
         query=data.get('query') if isinstance(data,dict) else None
         places=data.get('candidates') if isinstance(data,dict) else None
-        if not isinstance(query,str) or not 0<len(query)<=200 or not isinstance(places,list) or not 0<len(places)<=50:raise web.HTTPBadRequest()
+        if not isinstance(query,str) or not 0<len(query)<=200 or not isinstance(places,list) or not 0<len(places)<=NAVIGATION_CANDIDATES:raise web.HTTPBadRequest()
         candidates=[]
         for number,place in enumerate(places,1):
             if not isinstance(place,dict) or not isinstance(place.get('name'),str) or not 0<len(place['name'])<=200:raise web.HTTPBadRequest()
@@ -432,6 +435,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 verdict=navigation_match(await ask_model(http,self.config,question,float(self.config.get('FISH_NAVIGATION_MATCH_SECONDS',8))),len(candidates))
         except (ClientError,asyncio.TimeoutError,ValueError,KeyError,IndexError,TypeError,AttributeError):
             verdict=None
+        self.db.execute('DELETE FROM fish_navigation_matches WHERE at<?',(time.time()-7*86400,))
         self.db.execute('INSERT OR REPLACE INTO fish_navigation_matches VALUES(?,?,?,?,?)',(row[0],time.time(),query,json.dumps(candidates,ensure_ascii=False),json.dumps({verdict[0]:verdict[1]} if verdict else None)))
         self.db.commit()
         if not verdict:raise web.HTTPBadGateway(text='The place check did not answer')

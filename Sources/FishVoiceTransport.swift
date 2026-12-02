@@ -8,6 +8,7 @@ struct FishSessionToken:Decodable {
     let livekit_url:String
     let token:String
     let navigation_version:Int?
+    let navigation_candidates:Int?
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
@@ -172,8 +173,12 @@ struct FishSessionToken:Decodable {
         guard let matches=reply.matches else { throw URLError(.cannotParseResponse) }
         return .matches(indices(matches))
     }
-    func matchPlaces(_ query:String,_ candidates:[NavigationCandidate]) async throws -> NavigationMatch {
+    /// Hosts that predate the longer list reject more than twelve places.
+    static func candidateLimit(_ advertised:Int?) -> Int { min(max(advertised ?? 12,1),50) }
+    func matchPlaces(_ query:String,_ all:[NavigationCandidate]) async throws -> NavigationMatch {
         guard !closed,let token else { throw CancellationError() }
+        // Nearest first, so a shorter list keeps the same numbering.
+        let candidates=Array(all.prefix(Self.candidateLimit(token.navigation_candidates)))
         var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/navigation/match"))
         request.httpMethod="POST";request.timeoutInterval=10
         request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")

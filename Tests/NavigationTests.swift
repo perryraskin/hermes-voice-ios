@@ -59,6 +59,31 @@ final class NavigationTests: XCTestCase {
             XCTFail("A search that failed everywhere is a failure, not an empty result")
         } catch {}
     }
+    @MainActor func testSupersededRequestStopsEverySearchItStarted() async {
+        let origin = CLLocation(latitude: 40.8, longitude: -74.2)
+        var started = 0, stopped = 0
+        let allStarted = expectation(description: "every distance is being searched")
+        allStarted.expectedFulfillmentCount = VoiceNavigation.searchWidths.count
+        let request = Task { @MainActor in
+            try await VoiceNavigation.searchPlaces("Kessler", origin) { _, _, _ in
+                started += 1; allStarted.fulfill()
+                do { try await Task.sleep(for: .seconds(30)) } catch { stopped += 1; throw error }
+                return []
+            }
+        }
+        await fulfillment(of: [allStarted], timeout: 2)
+        request.cancel()
+        do { _ = try await request.value; XCTFail("A cancelled search has no result") } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(stopped, started)
+    }
+    @MainActor func testOlderHostsAreSentNoMorePlacesThanTheyAccept() throws {
+        XCTAssertEqual(FishVoiceTransport.candidateLimit(nil), 12)
+        XCTAssertEqual(FishVoiceTransport.candidateLimit(50), 50)
+        XCTAssertEqual(FishVoiceTransport.candidateLimit(500), 50)
+        XCTAssertEqual(FishVoiceTransport.candidateLimit(0), 1)
+        let old = Data(#"{"session_id":"s","transport":"livekit","livekit_url":"wss://x","token":"t","navigation_version":1}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(FishSessionToken.self, from: old).navigation_candidates)
+    }
     @MainActor func testDirectionsNameThePlaceNotOnlyItsCoordinates() throws {
         let origin = CLLocation(latitude: 40.8, longitude: -74.2), place = CLLocationCoordinate2D(latitude: 40.81, longitude: -74.2)
         let named = VoiceNavigation.directions(from: origin, to: place, placeID: "I521E602783BA9605")

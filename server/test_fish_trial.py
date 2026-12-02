@@ -653,6 +653,22 @@ class IncomingFishTests(AioHTTPTestCase):
         self.assertEqual(self.payload['overrides']['voice_id'], 'a' * 32)
         self.assertIn('Approve the preview?', self.payload['overrides']['first_message'])
 
+    async def test_session_tells_the_app_how_many_places_it_reads(self):
+        from unittest.mock import patch
+        class Response:
+            status=201
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            async def json(self):return {'session_id':'fish-plain','transport':'livekit','livekit_url':'wss://test.invalid','token':'test'}
+        class HTTP:
+            async def __aenter__(self):return self
+            async def __aexit__(self,*args):pass
+            def post(self,*args,**kwargs):return Response()
+        with patch('fish_trial.ClientSession',return_value=HTTP()):
+            response=await self.client.post('/v1/fish/sessions',headers={'Authorization':'Bearer owner-test'},json={'navigation_version':'1'})
+        result=await response.json()
+        self.assertEqual((result['navigation_version'],result['navigation_candidates']),(1,50))
+
     async def test_invalid_voice_is_rejected_before_registering_session(self):
         response = await self.client.post('/v1/fish/sessions',
             headers={'Authorization': 'Bearer owner-test'}, json={'voice_id': {'id': 'invalid'}})
@@ -785,6 +801,11 @@ class IncomingFishTests(AioHTTPTestCase):
         kept=db.execute("SELECT query,candidates,verdict FROM fish_navigation_matches WHERE session='nav'").fetchall()
         self.assertEqual(len(kept),1)
         self.assertEqual((kept[0][0],json.loads(kept[0][1])[49]['name'],json.loads(kept[0][2])),('Kessler','Kessler Rehabilitation Center',{'matches':[50]}))
+        # Kept places expire at the next place check even if no new session ever opens.
+        db.execute("INSERT INTO fish_navigation_matches VALUES('old',?,'q','[]','null')",(time.time()-8*86400,));db.commit()
+        with patch('fish_trial.ask_model',AsyncMock(return_value='{"matches":[1]}')):
+            await self.client.post(path,headers=owner,json=body)
+        self.assertEqual([r[0] for r in db.execute('SELECT session FROM fish_navigation_matches')],['nav'])
         db.execute("UPDATE fish_sessions SET navigation_version=0 WHERE id='nav'");db.commit()
         self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,403)
         db.execute("UPDATE fish_sessions SET ended=1 WHERE id='nav'");db.commit()

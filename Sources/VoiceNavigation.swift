@@ -69,7 +69,9 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
         var found: [MKMapItem] = [], seen = Set<String>(), failure: Error?, answered = false
         for task in tasks {
             do {
-                for item in try await task.value {
+                // A superseded request stops every search it started.
+                let items = try await withTaskCancellationHandler { try await task.value } onCancel: { tasks.forEach { $0.cancel() } }
+                for item in items {
                     let place = item.location.coordinate
                     let key = item.identifier?.rawValue ?? "\(item.name ?? "")|\((place.latitude * 10000).rounded())|\((place.longitude * 10000).rounded())"
                     if seen.insert(key).inserted { found.append(item) }
@@ -77,6 +79,7 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
                 answered = true
             } catch { failure = error }
         }
+        try Task.checkCancellation()
         if !answered, let failure { throw failure }
         return found
     }
@@ -85,7 +88,8 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
         request.naturalLanguageQuery = query
         request.region = MKCoordinateRegion(center: origin.coordinate, latitudinalMeters: width, longitudinalMeters: width)
         request.regionPriority = .required
-        return try await MKLocalSearch(request: request).start().mapItems
+        let search = MKLocalSearch(request: request)
+        return try await withTaskCancellationHandler { try await search.start().mapItems } onCancel: { search.cancel() }
     }
     static func directions(from origin: CLLocation, to place: CLLocationCoordinate2D, placeID: String?) -> URL {
         var url = URLComponents(string: "https://maps.apple.com/directions")!
