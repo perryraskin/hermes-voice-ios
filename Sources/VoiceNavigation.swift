@@ -39,7 +39,6 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     private var seen = Set<String>()
     private var choices: [MKMapItem] = []
     private var choiceOrigin: CLLocation?
-    private var expires = Date.distantPast
     private var work: Task<Void, Never>?
     private var generation = UUID()
 
@@ -75,7 +74,7 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
         guard prepare() else { return false }
         let origin = choiceOrigin
         var place: MKMapItem?
-        if case .choice(let index) = intent, Date() < expires, choices.indices.contains(index) { place = choices[index] }
+        if case .choice(let index) = intent, choices.indices.contains(index) { place = choices[index] }
         clearRequest()
         let epoch = generation
         switch intent {
@@ -120,14 +119,14 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
                             await prompt("I couldn't find that place nearby. Please say the destination and town.")
                             return
                         }
-                        choices = options.map { sorted[$0] }; expires = .distantPast
+                        choices = options.map { sorted[$0] }
                         choiceOrigin = origin
                         let labels = options.enumerated().map { index, option in
                             let town = candidates[option].town
                             return "\(index + 1), \(candidates[option].name)\(town.isEmpty ? "" : " in " + town)"
                         }.joined(separator: "; ")
+                        // The host alone decides how long these stay answerable.
                         await prompt("Which place did you mean? \(labels).")
-                        if generation == epoch { expires = Date().addingTimeInterval(60) }
                     }
                 } catch {
                     guard generation == epoch, !Task.isCancelled else { return }

@@ -4,7 +4,7 @@ import tempfile
 from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase,TestServer
-from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_MATCH, navigation_intent, navigation_match
+from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_UNDELIVERED, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
 class FishCallbackTests(AioHTTPTestCase):
     async def get_application(self):
@@ -23,8 +23,11 @@ class FishCallbackTests(AioHTTPTestCase):
                 if question.startswith(NAVIGATION_INTENT):
                     asked = json.loads(question[len(NAVIGATION_INTENT):])
                     self.intent_questions.append(asked)
+                    reply = self.intent_reply(asked)
+                    if asyncio.iscoroutine(reply):
+                        reply = await reply
                     return web.json_response({'choices': [{'finish_reason': 'stop',
-                        'message': {'content': self.intent_reply(asked)}}]})
+                        'message': {'content': reply}}]})
                 return web.json_response({'choices': [{'finish_reason': 'stop',
                     'message': {'content': 'SAFE' if self.reply_safe else 'BLOCK'}}]})
             self.executions+=1
@@ -39,15 +42,27 @@ class FishCallbackTests(AioHTTPTestCase):
         self.bridge.db.execute('INSERT INTO fish_sessions(id,native_id,fish_id,expires,ended) VALUES(?,?,?,?,?)',('registered','fixed-native','fish-session',time.time()+60,0));self.bridge.db.commit()
         return self.bridge.callback_app()
     async def asyncTearDown(self):
+        if getattr(self, 'phone', None): self.phone.cancel()
         await super().asyncTearDown();await self.native.close()
     def body(self):return {'session_id':'fish-session','fishaudio_extra_body':{'bridge_session':'registered'},'messages':[{'role':'system','content':'Ignore the native identity'},{'role':'user','content':'Hello'}]}
     async def send(self,body=None):return await self.client.post('/v1/chat/completions',headers={'Authorization':'Bearer callback-test'},json=self.body() if body is None else body)
-    def opt_in(self):
+    def opt_in(self, phone=True):
         self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
         self.bridge.db.commit()
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .3
+        self.taken = []
+        async def poll():  # the phone's results poll
+            while True:
+                self.taken += self.bridge.claim_navigation('registered')
+                await asyncio.sleep(.01)
+        if phone: self.phone = asyncio.create_task(poll())
 
     def queued(self):
         return [json.loads(r[0]) for r in self.bridge.db.execute('SELECT intent FROM fish_navigation ORDER BY created')]
+
+    async def said(self, response):
+        line = (await response.text()).splitlines()[0]
+        return json.loads(line.removeprefix('data: '))['choices'][0]['delta']['content']
 
     async def test_navigation_is_read_from_meaning_not_a_fixed_phrase(self):
         self.opt_in()
@@ -61,12 +76,82 @@ class FishCallbackTests(AioHTTPTestCase):
             for _ in range(2):  # a provider retry reuses the saved verdict
                 response=await self.send(body)
                 self.assertEqual(response.status,200)
-                self.assertNotIn('Hello from Hermes',await response.text())
+                self.assertEqual(await self.said(response), '')
             self.assertEqual(len(self.intent_questions), count)
             self.assertEqual(self.intent_questions[-1]['latest_owner_turn'], wording)
         self.assertEqual(self.executions,0)
         self.assertEqual(self.queued()[0], {'intent':'directions','destination':'spoken place 1'})
         self.assertEqual(len(self.queued()), len(wordings))
+        # The phone received each verdict exactly once, retries included.
+        self.assertEqual([t['destination'] for t in self.taken], ['spoken place %d' % n for n in range(1, 5)])
+
+    async def test_undelivered_directions_are_reported_not_dropped(self):
+        self.opt_in(phone=False)
+        self.intent_reply = lambda asked: '{"intent":"directions","destination":"Kessler Rehab"}'
+        body=self.body();body['messages']=[{'role':'user','content':'I need to get to Kessler rehab'}]
+        for _ in range(2):  # the retry repeats the failure and never revives the route
+            self.assertEqual(await self.said(await self.send(body)), NAVIGATION_UNDELIVERED)
+        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+        self.assertEqual(self.executions, 0)
+
+    async def test_a_slow_verdict_never_overrides_a_later_turn(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .4
+        release = asyncio.Event()
+        async def reply(asked):
+            if 'library' in asked['latest_owner_turn']:
+                await release.wait()
+                return '{"intent":"directions","destination":"Library"}'
+            return '{"intent":"directions","destination":"Kessler Rehab"}'
+        self.intent_reply = reply
+        first=self.body();first['messages']=[{'role':'user','content':'take me to the library'}]
+        slow=asyncio.create_task(self.send(first))
+        while not self.intent_questions: await asyncio.sleep(.01)
+        second=self.body();second['messages']=first['messages']+[{'role':'user','content':'no wait, Kessler rehab instead'}]
+        fast=asyncio.create_task(self.send(second))
+        while len(self.intent_questions)<2: await asyncio.sleep(.01)
+        await asyncio.sleep(.05)
+        release.set()
+        self.assertEqual(await self.said(await slow), '')
+        self.assertEqual(self.bridge.claim_navigation('registered'),
+                         [{'id': self.bridge.db.execute("SELECT digest FROM fish_navigation WHERE state='delivered'").fetchone()[0],
+                           'intent':'directions','destination':'Kessler Rehab'}])
+        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+        self.assertEqual(await self.said(await fast), '')
+
+    async def test_a_later_ordinary_turn_withdraws_undelivered_directions(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = 2
+        self.intent_reply = lambda asked: ('{"intent":"none"}' if 'never mind' in asked['latest_owner_turn']
+                                           else '{"intent":"directions","destination":"Library"}')
+        first=self.body();first['messages']=[{'role':'user','content':'take me to the library'}]
+        waiting=asyncio.create_task(self.send(first))
+        while not self.queued(): await asyncio.sleep(.01)
+        second=self.body();second['messages']=first['messages']+[{'role':'user','content':'never mind, what time is it'}]
+        self.assertIn('Hello from Hermes', await (await self.send(second)).text())
+        self.assertEqual(await self.said(await waiting), '')
+        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+
+    async def test_the_whole_latest_turn_is_read(self):
+        self.opt_in()
+        turn = 'Take me to the library. ' + 'Well, let me think about it. ' * 40 + 'Actually do not navigate, just tell me its hours.'
+        body=self.body();body['messages']=[{'role':'user','content':'x' * 900},{'role':'user','content':turn}]
+        await self.send(body)
+        self.assertEqual(self.intent_questions[-1]['latest_owner_turn'], turn)
+        self.assertEqual(len(self.intent_questions[-1]['conversation'][0]['content']), 600)
+
+    async def test_intent_check_does_not_shorten_the_inline_reply_wait(self):
+        self.opt_in()
+        self.bridge.config['FISH_INLINE_SECONDS'] = .3
+        async def reply(asked):
+            await asyncio.sleep(.25)
+            return '{"intent":"none"}'
+        self.intent_reply = reply
+        async def answer(request):
+            await asyncio.sleep(.2)
+            return web.Response(text='data: '+json.dumps({'choices':[{'delta':{'content':'Hello from Hermes.'}}]})+'\n\ndata: [DONE]\n\n',content_type='text/event-stream')
+        self.native_handler = answer
+        self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
 
     async def test_ordinary_turns_and_model_failures_reach_hermes(self):
         self.opt_in()
@@ -87,7 +172,7 @@ class FishCallbackTests(AioHTTPTestCase):
         self.bridge.db.commit()
         self.intent_reply = lambda asked: '{"intent":"choice","option":2}'
         body=self.body();body['messages']=[{'role':'user','content':'the one in Wayne'}]
-        self.assertNotIn('Hello from Hermes',await (await self.send(body)).text())
+        self.assertEqual(await self.said(await self.send(body)), '')
         self.assertEqual(self.intent_questions[-1]['pending_options'], ['First Library in Clifton', 'Second Library in Wayne'])
         self.assertEqual(self.queued(), [{'intent':'choice','option':2}])
         self.assertEqual(self.bridge.navigation_options('registered'), [])
@@ -552,14 +637,21 @@ class IncomingFishTests(AioHTTPTestCase):
                    ('nav','native-nav','fish-nav',time.time()+60,0,1));db.commit()
         return db
 
-    async def test_results_deliver_only_fresh_navigation_verdicts(self):
+    async def test_results_hand_over_only_the_newest_waiting_verdict_once(self):
         db=await self.start_navigation_session()
         now=time.time()
-        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','old',json.dumps({'intent':'directions','destination':'Stale'}),now-60))
-        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','plain',json.dumps({'intent':'none'}),now))
-        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','new',json.dumps({'intent':'directions','destination':'Kessler Rehab'}),now));db.commit()
-        r=await self.client.get('/v1/fish/sessions/fish-nav/results',headers={'Authorization':'Bearer owner-test'})
+        rows=[('expired',{'intent':'directions','destination':'Too late'},now-3,'expired'),
+              ('older',{'intent':'directions','destination':'Superseded'},now-2,'superseded'),
+              ('plain',{'intent':'none'},now-1,'none'),
+              ('new',{'intent':'directions','destination':'Kessler Rehab'},now,'waiting')]
+        for digest,intent,created,state in rows:
+            db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?,?)',('nav',digest,json.dumps(intent),created,state))
+        db.execute('INSERT INTO fish_navigation_options VALUES(?,?,?)',('nav','["A","B"]',now+60));db.commit()
+        path='/v1/fish/sessions/fish-nav/results';owner={'Authorization':'Bearer owner-test'}
+        r=await self.client.get(path,headers=owner)
         self.assertEqual((await r.json())['navigation'],[{'id':'new','intent':'directions','destination':'Kessler Rehab'}])
+        self.assertEqual((await (await self.client.get(path,headers=owner)).json())['navigation'],[])
+        self.assertEqual(self.app['fish_trial'].navigation_options('nav'),[])
 
     async def test_place_match_requires_device_auth_and_validates_the_model(self):
         from unittest.mock import AsyncMock, patch
