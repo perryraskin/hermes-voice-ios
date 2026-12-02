@@ -57,12 +57,44 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
         return (words.first == "the" ? Array(words.dropFirst()) : words).joined(separator: " ")
     }
+    /// Apple's search returns a sample of the matches in a region, not all of them, so one
+    /// wide search can omit the branch next door. Search every distance and merge.
+    static let searchWidths: [CLLocationDistance] = [5000, 12000, 24000, 40000]
     static func searchPlaces(_ query: String, _ origin: CLLocation) async throws -> [MKMapItem] {
+        try await searchPlaces(query, origin, within: searchRegion)
+    }
+    static func searchPlaces(_ query: String, _ origin: CLLocation,
+                             within region: @escaping (String, CLLocation, CLLocationDistance) async throws -> [MKMapItem]) async throws -> [MKMapItem] {
+        let tasks = searchWidths.map { width in Task { @MainActor in try await region(query, origin, width) } }
+        var found: [MKMapItem] = [], seen = Set<String>(), failure: Error?, answered = false
+        for task in tasks {
+            do {
+                for item in try await task.value {
+                    let place = item.location.coordinate
+                    let key = item.identifier?.rawValue ?? "\(item.name ?? "")|\((place.latitude * 10000).rounded())|\((place.longitude * 10000).rounded())"
+                    if seen.insert(key).inserted { found.append(item) }
+                }
+                answered = true
+            } catch { failure = error }
+        }
+        if !answered, let failure { throw failure }
+        return found
+    }
+    static func searchRegion(_ query: String, _ origin: CLLocation, _ width: CLLocationDistance) async throws -> [MKMapItem] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
-        request.region = MKCoordinateRegion(center: origin.coordinate, latitudinalMeters: 40000, longitudinalMeters: 40000)
+        request.region = MKCoordinateRegion(center: origin.coordinate, latitudinalMeters: width, longitudinalMeters: width)
         request.regionPriority = .required
         return try await MKLocalSearch(request: request).start().mapItems
+    }
+    static func directions(from origin: CLLocation, to place: CLLocationCoordinate2D, placeID: String?) -> URL {
+        var url = URLComponents(string: "https://maps.apple.com/directions")!
+        url.queryItems = [URLQueryItem(name: "source", value: "\(origin.coordinate.latitude),\(origin.coordinate.longitude)"),
+                          URLQueryItem(name: "destination", value: "\(place.latitude),\(place.longitude)")]
+            // The place itself, so Maps shows its name and details rather than a bare address.
+            + (placeID.map { [URLQueryItem(name: "destination-place-id", value: $0)] } ?? [])
+            + [URLQueryItem(name: "mode", value: "driving"), URLQueryItem(name: "start", value: "3")]
+        return url.url!
     }
     private static func meters(_ item: MKMapItem, from origin: CLLocation) -> CLLocationDistance {
         CLLocation(latitude: item.location.coordinate.latitude, longitude: item.location.coordinate.longitude).distance(from: origin)
@@ -89,7 +121,7 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
                     let found = try await search(query, origin)
                     guard generation == epoch, !Task.isCancelled else { return }
                     let sorted = Array(found.filter { CLLocationCoordinate2DIsValid($0.location.coordinate) }
-                        .sorted { Self.meters($0, from: origin) < Self.meters($1, from: origin) }.prefix(12))
+                        .sorted { Self.meters($0, from: origin) < Self.meters($1, from: origin) }.prefix(50))
                     guard !sorted.isEmpty else {
                         await prompt("I couldn't find that place nearby. Please say the destination and town.")
                         return
@@ -158,14 +190,10 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     }
     private func route(_ item: MKMapItem, from origin: CLLocation, epoch: UUID) async {
         guard epoch == generation, !Task.isCancelled else { return }
-        let coordinate = item.location.coordinate
-        var url = URLComponents(string: "https://maps.apple.com/directions")!
-        url.queryItems = [URLQueryItem(name: "source", value: "\(origin.coordinate.latitude),\(origin.coordinate.longitude)"),
-                          URLQueryItem(name: "destination", value: "\(coordinate.latitude),\(coordinate.longitude)"),
-                          URLQueryItem(name: "mode", value: "driving"), URLQueryItem(name: "start", value: "3")]
+        let url = Self.directions(from: origin, to: item.location.coordinate, placeID: item.identifier?.rawValue)
         await finish()
         guard epoch == generation, !Task.isCancelled else { return }
-        let success = await open(url.url!)
+        let success = await open(url)
         guard epoch == generation else { return }
         if !success { await prompt("I couldn't open driving directions in Apple Maps from this session.") }
     }

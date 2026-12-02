@@ -775,6 +775,16 @@ class IncomingFishTests(AioHTTPTestCase):
             with patch('fish_trial.ask_model',AsyncMock(return_value=reply)):
                 self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,502)
         self.assertEqual((await self.client.post(path,headers=owner,json={'query':'x','candidates':[]})).status,400)
+        # Unrelated nearby places can outnumber the branches, so the list is long
+        # enough to hold them all; what was offered and chosen is kept for diagnosis.
+        many=[{'name':'Clinic %d'%n,'town':'Clifton','miles':n/10} for n in range(49)]+[{'name':'Kessler Rehabilitation Center','town':'Clifton','miles':5.1}]
+        with patch('fish_trial.ask_model',AsyncMock(return_value='{"matches":[50]}')):
+            r=await self.client.post(path,headers=owner,json={'query':'Kessler','candidates':many})
+            self.assertEqual(await r.json(),{'matches':[50]})
+            self.assertEqual((await self.client.post(path,headers=owner,json={'query':'Kessler','candidates':many+many[:1]})).status,400)
+        kept=db.execute("SELECT query,candidates,verdict FROM fish_navigation_matches WHERE session='nav'").fetchall()
+        self.assertEqual(len(kept),1)
+        self.assertEqual((kept[0][0],json.loads(kept[0][1])[49]['name'],json.loads(kept[0][2])),('Kessler','Kessler Rehabilitation Center',{'matches':[50]}))
         db.execute("UPDATE fish_sessions SET navigation_version=0 WHERE id='nav'");db.commit()
         self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,403)
         db.execute("UPDATE fish_sessions SET ended=1 WHERE id='nav'");db.commit()

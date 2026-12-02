@@ -40,6 +40,34 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(parameters?.first { $0.name == "mode" }?.value, "driving")
         XCTAssertEqual(parameters?.first { $0.name == "start" }?.value, "3")
     }
+    /// Apple's search returns a sample, not every branch: a wide search can omit the
+    /// branch next door. Every distance is searched and the results are merged.
+    @MainActor func testNearestBranchMissingFromTheWideSearchIsStillFound() async throws {
+        let origin = CLLocation(latitude: 40.8, longitude: -74.2)
+        let near = Self.place("Kessler Rehabilitation Center", 40.805), mid = Self.place("Kessler Rehabilitation Center", 40.85)
+        let far = Self.place("Kessler Institute for Rehabilitation", 40.95)
+        var widths: [Double] = []
+        let found = try await VoiceNavigation.searchPlaces("Kessler", origin) { _, _, width in
+            widths.append(width)
+            if width < 6000 { throw NavigationFailure.location }
+            return width > 20000 ? [far, mid] : [mid, near, mid]
+        }
+        XCTAssertGreaterThan(Set(widths).count, 2)
+        XCTAssertEqual(found.map { $0.location.coordinate.latitude }.sorted(), [40.805, 40.85, 40.95])
+        do {
+            _ = try await VoiceNavigation.searchPlaces("Kessler", origin) { _, _, _ in throw NavigationFailure.location }
+            XCTFail("A search that failed everywhere is a failure, not an empty result")
+        } catch {}
+    }
+    @MainActor func testDirectionsNameThePlaceNotOnlyItsCoordinates() throws {
+        let origin = CLLocation(latitude: 40.8, longitude: -74.2), place = CLLocationCoordinate2D(latitude: 40.81, longitude: -74.2)
+        let named = VoiceNavigation.directions(from: origin, to: place, placeID: "I521E602783BA9605")
+        let items = URLComponents(url: named, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(items?.first { $0.name == "destination-place-id" }?.value, "I521E602783BA9605")
+        XCTAssertEqual(items?.first { $0.name == "destination" }?.value, "40.81,-74.2")
+        XCTAssertEqual(items?.first { $0.name == "start" }?.value, "3")
+        XCTAssertFalse(VoiceNavigation.directions(from: origin, to: place, placeID: nil).absoluteString.contains("place-id"))
+    }
     @MainActor func testHostVerdictsDecodeWithoutAnyPhraseMatching() throws {
         let data = Data(#"{"pending":false,"ready":[],"navigation":[{"id":"a","intent":"directions","destination":" Kessler Rehab "},{"id":"b","intent":"choice","option":2},{"id":"c","intent":"cancel"},{"id":"d","intent":"choice","option":0},{"id":"e","intent":"directions","destination":" "},{"id":"f","intent":"other"}]}"#.utf8)
         let verdicts = try XCTUnwrap(JSONDecoder().decode(FishVoiceTransport.DeferredResults.self, from: data).navigation)

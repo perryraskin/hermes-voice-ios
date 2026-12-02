@@ -167,6 +167,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.commit()
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation(session TEXT,digest TEXT,intent TEXT,created REAL,state TEXT,deadline REAL DEFAULT 0,PRIMARY KEY(session,digest))')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_options(session TEXT PRIMARY KEY,options TEXT,expires REAL)')
+        # The last place check of each session: what the phone found and what was chosen. No coordinates.
+        self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_matches(session TEXT PRIMARY KEY,at REAL,query TEXT,candidates TEXT,verdict TEXT)')
         self.db.commit()
         self.runs={};self.created=[];self.session_locks={};self.intents={}
         self.last_holding_lines = {}
@@ -249,6 +251,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.execute('DELETE FROM fish_task_turns WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_navigation WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_navigation_options WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
+        self.db.execute('DELETE FROM fish_navigation_matches WHERE at<?',(now-7*86400,))
         self.db.execute('DELETE FROM fish_sessions WHERE expires<?',(now-3600,));self.db.commit()
         self.created=[t for t in self.created if t>now-60]
         if len(self.created)>=2:raise web.HTTPTooManyRequests(text='Please wait before starting another trial')
@@ -416,7 +419,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         data=await request.json()
         query=data.get('query') if isinstance(data,dict) else None
         places=data.get('candidates') if isinstance(data,dict) else None
-        if not isinstance(query,str) or not 0<len(query)<=200 or not isinstance(places,list) or not 0<len(places)<=12:raise web.HTTPBadRequest()
+        if not isinstance(query,str) or not 0<len(query)<=200 or not isinstance(places,list) or not 0<len(places)<=50:raise web.HTTPBadRequest()
         candidates=[]
         for number,place in enumerate(places,1):
             if not isinstance(place,dict) or not isinstance(place.get('name'),str) or not 0<len(place['name'])<=200:raise web.HTTPBadRequest()
@@ -429,6 +432,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 verdict=navigation_match(await ask_model(http,self.config,question,float(self.config.get('FISH_NAVIGATION_MATCH_SECONDS',8))),len(candidates))
         except (ClientError,asyncio.TimeoutError,ValueError,KeyError,IndexError,TypeError,AttributeError):
             verdict=None
+        self.db.execute('INSERT OR REPLACE INTO fish_navigation_matches VALUES(?,?,?,?,?)',(row[0],time.time(),query,json.dumps(candidates,ensure_ascii=False),json.dumps({verdict[0]:verdict[1]} if verdict else None)))
+        self.db.commit()
         if not verdict:raise web.HTTPBadGateway(text='The place check did not answer')
         self.db.execute('DELETE FROM fish_navigation_options WHERE session=?',(row[0],))
         if verdict[0]=='ask':
