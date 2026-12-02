@@ -164,9 +164,33 @@ class FishCallbackTests(AioHTTPTestCase):
         self.assertTrue(self.bridge.acknowledge_navigation('registered', offered[0]['id']))
         self.assertTrue(self.bridge.acknowledge_navigation('registered', offered[0]['id']))  # lost acknowledgment, retried
         self.assertEqual(await self.said(await waiting), '')
+        # The acknowledgment's reply was lost: past the delivery deadline the
+        # phone can still fetch and re-acknowledge it, through a second connection.
         await asyncio.sleep(.45)
+        self.assertEqual(self.bridge.offered_navigation('registered'), offered)
+        self.assertTrue(self.bridge.acknowledge_navigation('registered', offered[0]['id']))
+        # Recovery is short, and ends at once when the owner says anything else.
+        self.bridge.db.execute('UPDATE fish_navigation SET created=created-60');self.bridge.db.commit()
         self.assertEqual(self.bridge.offered_navigation('registered'), [])
         self.assertFalse(self.bridge.acknowledge_navigation('registered', offered[0]['id']))
+
+    async def test_turns_arriving_at_the_same_instant_keep_their_order(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .4
+        self.intent_reply = lambda asked: json.dumps({'intent':'directions','destination':asked['latest_owner_turn']})
+        with patch('fish_trial.time.time', return_value=time.time()):
+            first=self.body();first['messages']=[{'role':'user','content':'Library'}]
+            second=self.body();second['messages']=first['messages']+[{'role':'user','content':'Airport'}]
+            older=asyncio.create_task(self.send(first))
+            while not self.bridge.db.execute('SELECT 1 FROM fish_navigation').fetchone(): await asyncio.sleep(.01)
+            newer=asyncio.create_task(self.send(second))
+            while len(self.queued())<2: await asyncio.sleep(.01)
+            self.assertEqual([o['destination'] for o in self.bridge.offered_navigation('registered')], ['Airport'])
+            library=self.bridge.db.execute("SELECT digest FROM fish_navigation WHERE intent LIKE '%Library%'").fetchone()[0]
+            self.assertFalse(self.bridge.acknowledge_navigation('registered', library))
+            self.assertEqual([t['destination'] for t in self.take()], ['Airport'])
+        self.assertEqual(await self.said(await older), '')
+        self.assertEqual(await self.said(await newer), '')
 
     async def test_deadline_holds_without_the_callback_and_across_retries(self):
         self.opt_in(phone=False)
