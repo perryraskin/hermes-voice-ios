@@ -48,7 +48,10 @@ enum CredentialStore {
     private let navigationSpeech = NavigationSpeech()
     private let navigationAudio = NavigationAudioCoordinator()
     lazy var navigation: VoiceNavigation = {
-        let router = VoiceNavigation.live(open: { [weak self] url in
+        let router = VoiceNavigation.live(match: { [weak self] query, candidates in
+            guard let transport = self?.fishTransport else { throw NavigationFailure.location }
+            return try await transport.matchPlaces(query, candidates)
+        }, open: { [weak self] url in
             let opened = await NavigationMaps.open(url)
             if !opened { self?.error="Apple Maps could not open driving directions. Please try again." }
             return opened
@@ -77,12 +80,9 @@ enum CredentialStore {
         router.finish = { [weak self] in await self?.navigationAudio.finish() }
         return router
     }()
-    func receiveNavigationTranscript(id: String, text: String) {
+    func receiveNavigationIntent(id: String, intent: NavigationIntent) {
         guard active, attentionCallID == nil, !usingGPTLive, !navigation.prompting else { return }
-        if !navigation.receive(text, id: id) {
-            navigationSpeech.stop()
-            fishTransport?.resumeAfterNavigation()
-        }
+        navigation.receive(intent, id: id)
     }
     var activityIdentifier=UUID()
     var activityStartedAt=Date()

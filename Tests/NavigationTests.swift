@@ -4,20 +4,33 @@ import MapKit
 @testable import HermesVoice
 
 final class NavigationTests: XCTestCase {
-    @MainActor func testFinalVoiceDispatchOpensNearestBranchOnce() async throws {
+    /// Perry's case: several Kessler locations plus an unrelated place. The host
+    /// says which results are the requested place; the nearest of those opens.
+    @MainActor func testHostVerdictOpensNearestMatchingBranchOnce() async throws {
         let session = VoiceSession()
         session.showConversationFixture()
         defer { session.end() }
         var opened: [URL] = []
+        var asked: [(String, [NavigationCandidate])] = []
         let dispatched = expectation(description: "Maps received the navigation URL")
         let origin = CLLocation(latitude: 40.8, longitude: -74.2)
         session.navigation = VoiceNavigation(location: { origin }, search: { _, _ in
-            [Self.place("Kessler Rehabilitation Center", 41.0), Self.place("Kessler Rehabilitation Center", 40.81)]
+            [Self.place("Kessler Institute for Rehabilitation", 41.0), Self.place("Kessler Diner", 40.805),
+             Self.place("Kessler Institute for Rehabilitation", 40.81), Self.place("Kessler Rehabilitation Center", 40.9)]
+        }, match: { query, candidates in
+            asked.append((query, candidates))
+            // Nearest first: diner, 40.81, 40.9, 41.0. Every Kessler rehab site matches; the diner does not.
+            return .matches([1, 2, 3])
         }, open: { opened.append($0); dispatched.fulfill(); return true }, say: { _ in })
-        session.receiveNavigationTranscript(id: "nav-1", text: "Take me to the Kessler Rehab Center")
-        session.receiveNavigationTranscript(id: "nav-1", text: "Take me to the Kessler Rehab Center")
+        session.receiveNavigationIntent(id: "nav-1", intent: .directions("Kessler Rehab Center"))
+        session.receiveNavigationIntent(id: "nav-1", intent: .directions("Kessler Rehab Center"))
         await fulfillment(of: [dispatched], timeout: 2)
         XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(asked.first?.0, "Kessler Rehab Center")
+        XCTAssertEqual(asked.first?.1.map(\.name), ["Kessler Diner", "Kessler Institute for Rehabilitation",
+                                                    "Kessler Rehabilitation Center", "Kessler Institute for Rehabilitation"])
+        XCTAssertEqual(asked.first?.1.map(\.miles), asked.first?.1.map(\.miles).sorted())
         let url = try XCTUnwrap(opened.first)
         let parameters = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         XCTAssertEqual(url.host, "maps.apple.com")
@@ -27,6 +40,36 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(parameters?.first { $0.name == "mode" }?.value, "driving")
         XCTAssertEqual(parameters?.first { $0.name == "start" }?.value, "3")
     }
+    @MainActor func testHostVerdictsDecodeWithoutAnyPhraseMatching() throws {
+        let data = Data(#"{"pending":false,"ready":[],"navigation":[{"id":"a","intent":"directions","destination":" Kessler Rehab "},{"id":"b","intent":"choice","option":2},{"id":"c","intent":"cancel"},{"id":"d","intent":"choice","option":0},{"id":"e","intent":"directions","destination":" "},{"id":"f","intent":"other"}]}"#.utf8)
+        let verdicts = try XCTUnwrap(JSONDecoder().decode(FishVoiceTransport.DeferredResults.self, from: data).navigation)
+        XCTAssertEqual(verdicts.map { NavigationIntent(kind: $0.intent, destination: $0.destination, option: $0.option) },
+                       [.directions("Kessler Rehab"), .choice(1), .cancel, nil, nil, nil])
+        // Hosts that predate navigation verdicts still decode.
+        XCTAssertNil(try JSONDecoder().decode(FishVoiceTransport.DeferredResults.self, from: Data(#"{"pending":false,"ready":[]}"#.utf8)).navigation)
+        XCTAssertEqual(try FishVoiceTransport.placeMatch(Data(#"{"matches":[1,3]}"#.utf8), count: 3), .matches([0, 2]))
+        XCTAssertEqual(try FishVoiceTransport.placeMatch(Data(#"{"ask":[2,9]}"#.utf8), count: 3), .ask([1]))
+        XCTAssertEqual(try FishVoiceTransport.placeMatch(Data(#"{"matches":[]}"#.utf8), count: 3), .matches([]))
+        XCTAssertThrowsError(try FishVoiceTransport.placeMatch(Data(#"{"other":1}"#.utf8), count: 3))
+    }
+    @MainActor func testWithoutHostJudgementOnlyAnIdenticalNameStarts() async {
+        struct Offline: Error {}
+        let opened = expectation(description: "identical name opened")
+        let exact = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
+            [Self.place("Other Place", 40.805), Self.place("The Library", 40.9), Self.place("Library", 40.81)]
+        }, match: { _, _ in throw Offline() }, open: { url in
+            XCTAssertTrue(url.absoluteString.contains("destination=40.81,-74.2")); opened.fulfill(); return true
+        }, say: { _ in XCTFail("An identical name needs no prompt") })
+        exact.receive(.directions("library"), id: "a")
+        await fulfillment(of: [opened], timeout: 2)
+        let refused = expectation(description: "a different name was not started")
+        let loose = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
+            [Self.place("Unrelated Hospital", 40.81)]
+        }, match: { _, _ in throw Offline() }, open: { _ in XCTFail("Unconfirmed place opened"); return true },
+        say: { _ in refused.fulfill() })
+        loose.receive(.directions("Kessler Rehab Center"), id: "a")
+        await fulfillment(of: [refused], timeout: 2)
+    }
     @MainActor func testProductionRouterWaitsForAudioBarriersBeforeMaps() async {
         var events: [String] = []
         var release: CheckedContinuation<Void, Never>?
@@ -34,7 +77,7 @@ final class NavigationTests: XCTestCase {
         let opened = expectation(description: "Maps opened after provider closed")
         let nav = VoiceNavigation(location: {
             events.append("location"); return CLLocation(latitude:40.8, longitude:-74.2)
-        }, search: { _,_ in [Self.place("Library",40.81)] }, open: { _ in
+        }, search: { _,_ in [Self.place("Library",40.81)] }, match: { _,_ in .matches([0]) }, open: { _ in
             events.append("maps"); opened.fulfill(); return true
         }, say: { _ in XCTFail("Success must not enqueue speech") })
         nav.prepare = { events.append("silence"); return true }
@@ -43,7 +86,7 @@ final class NavigationTests: XCTestCase {
             await withCheckedContinuation { release=$0; barrier.fulfill() }
             events.append("closed")
         }
-        nav.receive("Take me to the Library",id:"final")
+        nav.receive(.directions("Library"),id:"final")
         await fulfillment(of:[barrier],timeout:2)
         XCTAssertEqual(events,["silence","location","closing"])
         release?.resume()
@@ -54,9 +97,9 @@ final class NavigationTests: XCTestCase {
         var release: CheckedContinuation<Void,Never>?
         let closing=expectation(description:"closing")
         let finished=expectation(description:"finished")
-        let nav=VoiceNavigation(location:{ CLLocation(latitude:40.8,longitude:-74.2) },search:{ _,_ in [Self.place("Library",40.81)] },open:{ _ in XCTFail("Cancelled route opened"); return true },say:{ _ in })
+        let nav=VoiceNavigation(location:{ CLLocation(latitude:40.8,longitude:-74.2) },search:{ _,_ in [Self.place("Library",40.81)] },match:{ _,_ in .matches([0]) },open:{ _ in XCTFail("Cancelled route opened"); return true },say:{ _ in })
         nav.finish = { await withCheckedContinuation { release=$0; closing.fulfill() }; finished.fulfill() }
-        nav.receive("take me to Library",id:"a")
+        nav.receive(.directions("Library"),id:"a")
         await fulfillment(of:[closing],timeout:2)
         nav.reset(); release?.resume()
         await fulfillment(of:[finished],timeout:2)
@@ -129,35 +172,39 @@ final class NavigationTests: XCTestCase {
             events.append("failure speech"); spoken.fulfill()
         }
         let nav = VoiceNavigation(location: { CLLocation(latitude:40.8,longitude:-74.2) },
-            search: { _, _ in [Self.place("Library",40.81)] },
+            search: { _, _ in [Self.place("Library",40.81)] }, match: { _, _ in .matches([0]) },
             open: { _ in events.append("maps"); return false }, say: { await audio.prompt($0) })
         nav.prepare = { audio.prepare() }; nav.finish = { await audio.finish() }
-        nav.receive("Take me to Library", id: "a")
+        nav.receive(.directions("Library"), id: "a")
         await fulfillment(of: [closing], timeout: 2)
         XCTAssertEqual(events, ["silence", "disconnect"])
         disconnect?.resume()
         await fulfillment(of: [spoken], timeout: 2)
         XCTAssertEqual(events, ["silence", "disconnect", "disconnected", "maps", "failure speech"])
     }
-    @MainActor func testPromptEchoCannotClearChoicesAndOrdinaryTokensStayOrdinary() async {
+    @MainActor func testVerdictsDuringAPromptAreIgnoredAndChoicesSurviveIt() async {
         var completion: CheckedContinuation<Void, Never>?
+        var opens = 0
         let speaking = expectation(description: "choice prompt")
         let opened = expectation(description: "choice retained")
         let nav = VoiceNavigation(location: { CLLocation(latitude:40.8,longitude:-74.2) },
             search: { _, _ in [Self.place("First Library",40.81), Self.place("Second Library",40.82)] },
-            open: { _ in opened.fulfill(); return true }, say: { _ in
+            match: { _, _ in .ask([0, 1]) },
+            open: { url in
+                XCTAssertTrue(url.absoluteString.contains("destination=40.82,-74.2"))
+                opens += 1; opened.fulfill(); return true
+            }, say: { _ in
                 await withCheckedContinuation { completion = $0; speaking.fulfill() }
             })
-        nav.receive("Take me to Library", id: "a")
+        nav.receive(.directions("Library"), id: "a")
         await fulfillment(of: [speaking], timeout: 2)
-        XCTAssertTrue(nav.receive("Which place did you mean?", id: "echo"))
+        XCTAssertFalse(nav.receive(.choice(0), id: "during-prompt"))
         completion?.resume()
         for _ in 0..<10 { await Task.yield() }
-        nav.receive("directions option two", id: "b")
+        XCTAssertTrue(nav.receive(.choice(1), id: "b"))
         await fulfillment(of: [opened], timeout: 2)
-        XCTAssertFalse(nav.receive("number two", id: "c"))
-        XCTAssertFalse(nav.receive("stop", id: "d"))
-        XCTAssertFalse(nav.receive("the directions option two", id: "e"))
+        XCTAssertFalse(nav.receive(.choice(1), id: "b"))
+        XCTAssertEqual(opens, 1)
     }
     @MainActor func testProductionTeardownDoesNotWaitForRemoteNetwork() async {
         var remote: CheckedContinuation<Void, Never>?
@@ -175,16 +222,16 @@ final class NavigationTests: XCTestCase {
         remote?.resume()
     }
     @MainActor func testCancelAndLookupErrorsResumeAtSpeechCompletion() async {
-        for command in ["cancel directions", "directions option two", "take me to Library"] {
+        for (name, command) in [("cancel", NavigationIntent.cancel), ("choice", .choice(1)), ("directions", .directions("Library"))] {
             let audio = NavigationAudioCoordinator()
-            let resumed = expectation(description: command)
+            let resumed = expectation(description: name)
             audio.silence = { true }
             audio.speak = { _, standalone in XCTAssertFalse(standalone); XCTAssertTrue(audio.suspended) }
             audio.resume = { resumed.fulfill() }
             let nav = VoiceNavigation(location: { throw NavigationFailure.permission }, search: { _, _ in [] },
-                open: { _ in XCTFail(); return false }, say: { await audio.prompt($0) })
+                match: { _, _ in .matches([]) }, open: { _ in XCTFail(); return false }, say: { await audio.prompt($0) })
             nav.prepare = { audio.prepare() }
-            nav.receive(command, id: command)
+            nav.receive(command, id: name)
             await fulfillment(of: [resumed], timeout: 2)
             XCTAssertFalse(audio.suspended)
         }
@@ -194,47 +241,54 @@ final class NavigationTests: XCTestCase {
         item.name = name
         return item
     }
-    @MainActor func testDifferentNamesRequireSpokenChoice() async {
+    @MainActor func testDifferentPlacesRequireSpokenChoice() async {
         var opened = 0
         var prompts: [String] = []
         let choice = expectation(description: "Two different places requested a choice")
         let dispatched = expectation(description: "Maps received the selected place")
         let nav = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
             [Self.place("Kessler Rehabilitation Center", 40.81), Self.place("Kessler Institute", 40.82)]
-        }, open: { _ in opened += 1; dispatched.fulfill(); return true }, say: { prompts.append($0); choice.fulfill() })
-        XCTAssertTrue(nav.receive("Get me directions for Kessler", id: "a"))
+        }, match: { _, _ in .ask([0, 1]) }, open: { url in
+            XCTAssertTrue(url.absoluteString.contains("destination=40.82,-74.2"))
+            opened += 1; dispatched.fulfill(); return true
+        }, say: { prompts.append($0); choice.fulfill() })
+        XCTAssertTrue(nav.receive(.directions("Kessler"), id: "a"))
         await fulfillment(of: [choice], timeout: 2)
         XCTAssertEqual(opened, 0)
-        XCTAssertTrue(prompts.last?.contains("Which") == true)
-        XCTAssertTrue(nav.receive("directions option two", id: "b"))
+        XCTAssertEqual(prompts.last, "Which place did you mean? 1, Kessler Rehabilitation Center; 2, Kessler Institute.")
+        XCTAssertTrue(nav.receive(.choice(1), id: "b"))
         await fulfillment(of: [dispatched], timeout: 2)
         XCTAssertEqual(opened, 1)
     }
-    @MainActor func testUnrelatedSoleResultCannotAutoLaunch() async {
+    @MainActor func testNoMatchingResultNeverOpensMaps() async {
         var opened = false
-        let choice = expectation(description: "A sole nonmatching result required confirmation")
+        let told = expectation(description: "The owner was told nothing matched")
+        let again = expectation(description: "A stale choice was refused")
+        var prompts = 0
         let nav = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
             [Self.place("Unrelated Hospital", 40.81)]
-        }, open: { _ in opened = true; return true }, say: { _ in choice.fulfill() })
-        nav.receive("Take me to Kessler Rehab Center", id: "a")
-        await fulfillment(of: [choice], timeout: 2)
+        }, match: { _, _ in .matches([]) }, open: { _ in opened = true; return true }, say: { _ in
+            prompts += 1; (prompts == 1 ? told : again).fulfill()
+        })
+        nav.receive(.directions("Kessler Rehab Center"), id: "a")
+        await fulfillment(of: [told], timeout: 2)
         XCTAssertFalse(opened)
-        XCTAssertFalse(nav.receive("What's the weather?", id: "b"))
-        XCTAssertFalse(nav.receive("one", id: "c"))
+        nav.receive(.choice(0), id: "b")
+        await fulfillment(of: [again], timeout: 2)
         XCTAssertFalse(opened)
     }
     @MainActor func testPartialsNeverNavigate() throws {
         let session = VoiceSession(); session.showConversationFixture()
         defer { session.end() }
-        session.navigation = VoiceNavigation(location: { XCTFail("partial requested location"); throw NavigationFailure.location }, search: { _, _ in [] }, open: { _ in XCTFail(); return true }, say: { _ in })
+        session.navigation = VoiceNavigation(location: { XCTFail("partial requested location"); throw NavigationFailure.location }, search: { _, _ in [] }, match: { _, _ in .matches([]) }, open: { _ in XCTFail(); return true }, say: { _ in })
         try session.handle(WireEvent(type: "partial", text: "take me to Kessler", audio: nil, turn: "partial"))
     }
     @MainActor func testPermissionFailureNeverOpensMaps() async {
         var opened = false
         var prompt = ""
         let refusal = expectation(description: "Missing permission was explained")
-        let nav = VoiceNavigation(location: { throw NavigationFailure.permission }, search: { _, _ in XCTFail(); return [] }, open: { _ in opened = true; return true }, say: { prompt = $0; refusal.fulfill() })
-        XCTAssertTrue(nav.receive("get me directions to Kessler", id: "a"))
+        let nav = VoiceNavigation(location: { throw NavigationFailure.permission }, search: { _, _ in XCTFail(); return [] }, match: { _, _ in .matches([]) }, open: { _ in opened = true; return true }, say: { prompt = $0; refusal.fulfill() })
+        XCTAssertTrue(nav.receive(.directions("Kessler"), id: "a"))
         await fulfillment(of: [refusal], timeout: 2)
         XCTAssertFalse(opened)
         XCTAssertTrue(prompt.contains("location"))

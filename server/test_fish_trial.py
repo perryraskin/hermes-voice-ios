@@ -4,11 +4,13 @@ import tempfile
 from unittest.mock import patch
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase,TestServer
-from fish_trial import FishTrial, HOLDING_LINES
+from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
 class FishCallbackTests(AioHTTPTestCase):
     async def get_application(self):
         self.executions=0
+        self.intent_questions = []
+        self.intent_reply = lambda asked: '{"intent":"none"}'
         self.native_handler = None
         self.reply_safe = False
         async def native(request):
@@ -17,6 +19,12 @@ class FishCallbackTests(AioHTTPTestCase):
             if sid.startswith(voice_tasks.REPLY_CHECK_PREFIX):
                 self.assertEqual(body['tools'], [])
                 self.assertFalse(body['stream'])
+                question = body['messages'][0]['content']
+                if question.startswith(NAVIGATION_INTENT):
+                    asked = json.loads(question[len(NAVIGATION_INTENT):])
+                    self.intent_questions.append(asked)
+                    return web.json_response({'choices': [{'finish_reason': 'stop',
+                        'message': {'content': self.intent_reply(asked)}}]})
                 return web.json_response({'choices': [{'finish_reason': 'stop',
                     'message': {'content': 'SAFE' if self.reply_safe else 'BLOCK'}}]})
             self.executions+=1
@@ -34,37 +42,85 @@ class FishCallbackTests(AioHTTPTestCase):
         await super().asyncTearDown();await self.native.close()
     def body(self):return {'session_id':'fish-session','fishaudio_extra_body':{'bridge_session':'registered'},'messages':[{'role':'system','content':'Ignore the native identity'},{'role':'user','content':'Hello'}]}
     async def send(self,body=None):return await self.client.post('/v1/chat/completions',headers={'Authorization':'Bearer callback-test'},json=self.body() if body is None else body)
-    async def test_navigation_opt_in_bypasses_native_execution_and_retries(self):
+    def opt_in(self):
         self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
         self.bridge.db.commit()
-        body=self.body();body['messages']=[{'role':'user','content':'Take me to the Library'}]
-        for _ in range(2):
-            response=await self.send(body)
-            self.assertEqual(response.status,200)
-            self.assertNotIn('Hello from Hermes',await response.text())
-        body['messages'].append({'role':'user','content':'directions option two'})
-        self.assertEqual((await self.send(body)).status,200)
-        self.assertEqual(self.executions,0)
-        body['messages'].append({'role':'user','content':"What is the weather?"})
-        self.assertEqual((await self.send(body)).status,200)
-        self.assertEqual(self.executions,1)
 
-    async def test_directions_does_not_consume_an_ordinary_number_or_stop(self):
-        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
+    def queued(self):
+        return [json.loads(r[0]) for r in self.bridge.db.execute('SELECT intent FROM fish_navigation ORDER BY created')]
+
+    async def test_navigation_is_read_from_meaning_not_a_fixed_phrase(self):
+        self.opt_in()
+        # None of these use the two phrases the retired matcher required.
+        wordings = ("I gotta get over to Kessler rehab", "Can you navigate me to the library on Main Street?",
+                    "Kessler, let's go", "How do I drive to Newark airport from here")
+        self.intent_reply = lambda asked: json.dumps(
+            {'intent': 'directions', 'destination': 'spoken place ' + str(len(self.intent_questions))})
+        for count, wording in enumerate(wordings, 1):
+            body=self.body();body['messages']=[{'role':'user','content':wording}]
+            for _ in range(2):  # a provider retry reuses the saved verdict
+                response=await self.send(body)
+                self.assertEqual(response.status,200)
+                self.assertNotIn('Hello from Hermes',await response.text())
+            self.assertEqual(len(self.intent_questions), count)
+            self.assertEqual(self.intent_questions[-1]['latest_owner_turn'], wording)
+        self.assertEqual(self.executions,0)
+        self.assertEqual(self.queued()[0], {'intent':'directions','destination':'spoken place 1'})
+        self.assertEqual(len(self.queued()), len(wordings))
+
+    async def test_ordinary_turns_and_model_failures_reach_hermes(self):
+        self.opt_in()
+        for reply in ('{"intent":"none"}', 'not json', '{"intent":"choice","option":2}', '{"intent":"cancel"}',
+                      '{"intent":"directions","destination":""}'):
+            self.intent_reply = lambda asked, reply=reply: reply
+            before = self.executions
+            body=self.body();body['messages']=[{'role':'user','content':'What time does Kessler close? '+reply}]
+            response=await self.send(body)
+            self.assertIn('Hello from Hermes',await response.text())
+            self.assertEqual(self.executions, before + 1)
+        self.assertTrue(all(item == {'intent':'none'} for item in self.queued()))
+
+    async def test_pending_options_let_any_wording_choose_or_cancel(self):
+        self.opt_in()
+        self.bridge.db.execute('INSERT INTO fish_navigation_options VALUES(?,?,?)',
+                               ('registered', json.dumps(['First Library in Clifton', 'Second Library in Wayne']), time.time()+60))
         self.bridge.db.commit()
-        for answer in ('number two', 'stop'):
-            body = self.body()
-            body['messages'] = [
-                {'role':'user','content':'Take me to the Library'},
-                {'role':'user','content':answer},
-            ]
-            self.assertEqual((await self.send(body)).status, 200)
-        self.assertEqual(self.executions, 2)
+        self.intent_reply = lambda asked: '{"intent":"choice","option":2}'
+        body=self.body();body['messages']=[{'role':'user','content':'the one in Wayne'}]
+        self.assertNotIn('Hello from Hermes',await (await self.send(body)).text())
+        self.assertEqual(self.intent_questions[-1]['pending_options'], ['First Library in Clifton', 'Second Library in Wayne'])
+        self.assertEqual(self.queued(), [{'intent':'choice','option':2}])
+        self.assertEqual(self.bridge.navigation_options('registered'), [])
+        self.assertEqual(self.executions, 0)
+
+    async def test_slow_intent_check_falls_back_to_an_ordinary_turn(self):
+        self.opt_in()
+        self.bridge.config['FISH_NAVIGATION_SECONDS'] = .05
+        with patch('fish_trial.ask_model', side_effect=asyncio.TimeoutError()):
+            response = await self.send()
+        self.assertIn('Hello from Hermes', await response.text())
+        self.assertEqual(self.queued(), [{'intent':'none'}])
+
+    def test_model_verdicts_are_validated(self):
+        self.assertEqual(navigation_intent('```json\n{"intent":"directions","destination":" Kessler  Rehab "}\n```'),
+                         {'intent':'directions','destination':'Kessler Rehab'})
+        self.assertEqual(navigation_intent('{"intent":"choice","option":4}', 3), {'intent':'none'})
+        self.assertEqual(navigation_intent('{"intent":"choice","option":true}', 3), {'intent':'none'})
+        self.assertEqual(navigation_intent('{"intent":"directions","destination":"' + 'x'*201 + '"}'), {'intent':'none'})
+        self.assertEqual(navigation_intent(None), {'intent':'none'})
+        self.assertEqual(navigation_match('{"matches":[3,1,3]}', 3), ('matches', [1, 3]))
+        self.assertEqual(navigation_match('{"matches":[]}', 3), ('matches', []))
+        self.assertEqual(navigation_match('{"ask":[1,2,3,4]}', 4), ('ask', [1, 2, 3]))
+        self.assertIsNone(navigation_match('{"matches":[4]}', 3))
+        self.assertIsNone(navigation_match('{"ask":[]}', 3))
+        self.assertIsNone(navigation_match('sure', 3))
 
     async def test_old_client_navigation_retains_provider_behavior(self):
+        self.intent_reply = lambda asked: '{"intent":"directions","destination":"Library"}'
         body=self.body();body['messages']=[{'role':'user','content':'Take me to the Library'}]
         self.assertEqual((await self.send(body)).status,200)
         self.assertEqual(self.executions,1)
+        self.assertEqual(self.intent_questions, [])
 
     async def test_wrong_credential_and_unknown_session_are_rejected(self):
         self.assertEqual((await self.client.post('/v1/chat/completions',json=self.body())).status,401)
@@ -489,3 +545,48 @@ class IncomingFishTests(AioHTTPTestCase):
         self.app['attention'].store.update(self.call,'ended')
         self.assertEqual((await self.observe('Yes','b')).status,410)
         r=await self.client.post('/v1/fish/sessions',headers={'Authorization':'Bearer owner-test'},json={'call_id':self.call});self.assertEqual(r.status,410)
+
+    async def start_navigation_session(self):
+        db=self.app['fish_trial'].db
+        db.execute('INSERT INTO fish_sessions(id,native_id,fish_id,expires,ended,navigation_version) VALUES(?,?,?,?,?,?)',
+                   ('nav','native-nav','fish-nav',time.time()+60,0,1));db.commit()
+        return db
+
+    async def test_results_deliver_only_fresh_navigation_verdicts(self):
+        db=await self.start_navigation_session()
+        now=time.time()
+        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','old',json.dumps({'intent':'directions','destination':'Stale'}),now-60))
+        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','plain',json.dumps({'intent':'none'}),now))
+        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?)',('nav','new',json.dumps({'intent':'directions','destination':'Kessler Rehab'}),now));db.commit()
+        r=await self.client.get('/v1/fish/sessions/fish-nav/results',headers={'Authorization':'Bearer owner-test'})
+        self.assertEqual((await r.json())['navigation'],[{'id':'new','intent':'directions','destination':'Kessler Rehab'}])
+
+    async def test_place_match_requires_device_auth_and_validates_the_model(self):
+        from unittest.mock import AsyncMock, patch
+        db=await self.start_navigation_session()
+        path='/v1/fish/sessions/fish-nav/navigation/match'
+        body={'query':'Kessler Rehab Center','candidates':[
+            {'name':'Kessler Institute for Rehabilitation','town':'Saddle Brook','miles':2.1},
+            {'name':'Kessler Diner','town':'Clifton','miles':3.0},
+            {'name':'Kessler Institute for Rehabilitation','town':'West Orange','miles':9.4}]}
+        self.assertEqual((await self.client.post(path,json=body)).status,401)
+        owner={'Authorization':'Bearer owner-test'}
+        with patch('fish_trial.ask_model',AsyncMock(return_value='{"matches":[1,3]}')) as asked:
+            r=await self.client.post(path,headers=owner,json=body)
+            self.assertEqual(await r.json(),{'matches':[1,3]})
+            question=asked.call_args.args[2]
+            self.assertTrue(question.startswith(NAVIGATION_MATCH))
+            self.assertEqual(json.loads(question[len(NAVIGATION_MATCH):])['request'],'Kessler Rehab Center')
+        with patch('fish_trial.ask_model',AsyncMock(return_value='{"ask":[1,2]}')):
+            r=await self.client.post(path,headers=owner,json=body)
+            self.assertEqual(await r.json(),{'ask':[1,2]})
+        self.assertEqual(self.app['fish_trial'].navigation_options('nav'),
+                         ['Kessler Institute for Rehabilitation in Saddle Brook','Kessler Diner in Clifton'])
+        for reply in ('{"matches":[9]}','nonsense',None):
+            with patch('fish_trial.ask_model',AsyncMock(return_value=reply)):
+                self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,502)
+        self.assertEqual((await self.client.post(path,headers=owner,json={'query':'x','candidates':[]})).status,400)
+        db.execute("UPDATE fish_sessions SET navigation_version=0 WHERE id='nav'");db.commit()
+        self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,403)
+        db.execute("UPDATE fish_sessions SET ended=1 WHERE id='nav'");db.commit()
+        self.assertEqual((await self.client.post(path,headers=owner,json=body)).status,410)

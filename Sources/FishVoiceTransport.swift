@@ -22,6 +22,7 @@ struct FishSessionToken:Decodable {
     private var resultTask:Task<Void,Never>?
     private let resultDelivery = NavigationResultDelivery()
     private var lastUserSpeech=Date.distantPast
+    private var promptPollUntil=Date.distantPast
     private var muteChanging=false
     private var connectionReady=false
     private var microphoneStarting=false
@@ -131,8 +132,38 @@ struct FishSessionToken:Decodable {
         VoiceProvider.fish.supportsSpokenNavigation && isFinal && isOwner && version == 1
     }
     private func finalTranscript(id:String,identity:Participant.Identity,text:String,isFinal:Bool) {
-        guard !closed, !navigationSilenced, session?.navigation.prompting != true, Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:identity == room.localParticipant.identity,version:token?.navigation_version) else { return }
-        session?.receiveNavigationTranscript(id:"fish:" + id,text:text)
+        // The host reads the turn's meaning; a finished owner turn only makes
+        // the app ask sooner whether it was a request for directions.
+        guard !closed, Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:identity == room.localParticipant.identity,version:token?.navigation_version) else { return }
+        promptPollUntil=Date().addingTimeInterval(10)
+    }
+    private func receiveNavigation(_ verdicts:[NavigationVerdict]) {
+        guard !closed, !navigationSilenced, session?.navigation.prompting != true, token?.navigation_version == 1 else { return }
+        for verdict in verdicts {
+            guard let intent=NavigationIntent(kind:verdict.intent,destination:verdict.destination,option:verdict.option) else { continue }
+            session?.receiveNavigationIntent(id:"fish:" + verdict.id,intent:intent)
+        }
+    }
+    struct NavigationVerdict:Decodable,Equatable { let id:String;let intent:String;let destination:String?;let option:Int? }
+    private struct PlaceMatch:Decodable { let matches:[Int]?;let ask:[Int]? }
+    static func placeMatch(_ data:Data,count:Int) throws -> NavigationMatch {
+        let reply=try JSONDecoder().decode(PlaceMatch.self,from:data)
+        // The host numbers candidates from one; the router indexes from zero.
+        func indices(_ numbers:[Int]) -> [Int] { numbers.map { $0-1 }.filter { (0..<count).contains($0) } }
+        if let ask=reply.ask,!indices(ask).isEmpty { return .ask(indices(ask)) }
+        guard let matches=reply.matches else { throw URLError(.cannotParseResponse) }
+        return .matches(indices(matches))
+    }
+    func matchPlaces(_ query:String,_ candidates:[NavigationCandidate]) async throws -> NavigationMatch {
+        guard !closed,let token else { throw CancellationError() }
+        var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/navigation/match"))
+        request.httpMethod="POST";request.timeoutInterval=10
+        request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.httpBody=try JSONSerialization.data(withJSONObject:["query":query,"candidates":candidates.map { ["name":$0.name,"town":$0.town,"miles":$0.miles] as [String:Any] }])
+        let (data,response)=try await PrivateHTTP.data(for:request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try Self.placeMatch(data,count:candidates.count)
     }
     private func transcript(id:String,identity:Participant.Identity,text:String) {
         guard !closed else { return }
@@ -162,11 +193,14 @@ struct FishSessionToken:Decodable {
             catch { guard !closed else { return };session?.error="The microphone could not be changed.";completion?(false) }
         }
     }
-    private struct DeferredResults:Decodable { let pending:Bool;let ready:[String] }
+    struct DeferredResults:Decodable { let pending:Bool;let ready:[String];let navigation:[NavigationVerdict]? }
     private func watchResults(_ token:FishSessionToken) {
         resultTask=Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for:.seconds(2)) } catch { return }
+                // Poll quickly just after the owner finishes speaking so a
+                // request for directions starts without a two second wait.
+                let quick=(self?.promptPollUntil ?? .distantPast) > Date()
+                do { try await Task.sleep(for:.milliseconds(quick ? 400:2000)) } catch { return }
                 guard let self,!self.closed else { return }
                 do {
                     var request=URLRequest(url:self.host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/results"))
@@ -176,6 +210,8 @@ struct FishSessionToken:Decodable {
                     if status==404 || status==410 { return }
                     guard status==200,!self.closed else { continue }
                     let results=try JSONDecoder().decode(DeferredResults.self,from:data)
+                    self.receiveNavigation(results.navigation ?? [])
+                    guard !self.closed else { return }
                     if results.pending || !results.ready.isEmpty {
                         try await self.room.localParticipant.publish(data:Data("{\"type\":\"user.activity\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
                     }

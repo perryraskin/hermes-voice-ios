@@ -3,11 +3,34 @@ import CoreLocation
 import AVFoundation
 import UIKit
 
-/// One router per shared voice session. Only completed owner transcripts enter here.
+/// What the owner meant, as read by the voice model on the host. The app never
+/// matches wording itself: any phrasing that means "navigate there" arrives here.
+enum NavigationIntent: Equatable {
+    case directions(String), choice(Int), cancel
+    init?(kind: String, destination: String?, option: Int?) {
+        switch kind {
+        case "directions":
+            guard let place = destination?.trimmingCharacters(in: .whitespacesAndNewlines), !place.isEmpty else { return nil }
+            self = .directions(place)
+        case "choice":
+            guard let option, option >= 1 else { return nil }
+            self = .choice(option - 1)
+        case "cancel": self = .cancel
+        default: return nil
+        }
+    }
+}
+struct NavigationCandidate: Equatable { let name: String; let town: String; let miles: Double }
+/// Indices into the candidates, which are ordered nearest first.
+enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
+
+/// One router per shared voice session. Only host verdicts on completed owner turns enter here.
 @MainActor final class VoiceNavigation {
     typealias Search = (String, CLLocation) async throws -> [MKMapItem]
+    typealias Match = (String, [NavigationCandidate]) async throws -> NavigationMatch
     private let location: () async throws -> CLLocation
     private let search: Search
+    private let match: Match
     private let open: (URL) async -> Bool
     private let say: (String) async -> Void
     var prepare: () -> Bool = { true }
@@ -20,27 +43,19 @@ import UIKit
     private var work: Task<Void, Never>?
     private var generation = UUID()
 
-    init(location: @escaping () async throws -> CLLocation, search: @escaping Search,
+    init(location: @escaping () async throws -> CLLocation, search: @escaping Search, match: @escaping Match,
          open: @escaping (URL) async -> Bool, say: @escaping (String) async -> Void) {
-        self.location = location; self.search = search; self.open = open; self.say = say
+        self.location = location; self.search = search; self.match = match; self.open = open; self.say = say
     }
-    static func live(open: @escaping (URL) async -> Bool = NavigationMaps.open, say: @escaping (String) async -> Void) -> VoiceNavigation {
+    static func live(match: @escaping Match, open: @escaping (URL) async -> Bool = NavigationMaps.open,
+                     say: @escaping (String) async -> Void) -> VoiceNavigation {
         let locator = NavigationLocation()
-        return VoiceNavigation(location: { try await locator.current() }, search: searchPlaces,
+        return VoiceNavigation(location: { try await locator.current() }, search: searchPlaces, match: match,
                                open: open, say: say)
-    }
-    static func destination(_ text: String) -> String? {
-        let pattern = #"^\s*(?:please\s+)?(?:take me to|get me directions (?:to|for))\s+(.+?)\s*[.!?]*$"#
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else { return nil }
-        let query = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty ? nil : query
     }
     static func normalized(_ name: String) -> String {
         let words = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-            .map { $0 == "rehab" ? "rehabilitation" : $0 }
         return (words.first == "the" ? Array(words.dropFirst()) : words).joined(separator: " ")
     }
     static func searchPlaces(_ query: String, _ origin: CLLocation) async throws -> [MKMapItem] {
@@ -50,31 +65,23 @@ import UIKit
         request.regionPriority = .required
         return try await MKLocalSearch(request: request).start().mapItems
     }
-    @discardableResult func receive(_ text: String, id: String) -> Bool {
-        guard !prompting else { return true }
-        let query = Self.destination(text)
-        let answer = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }.joined(separator: " ")
-        let option = ["directions option one": 0, "directions option 1": 0,
-                      "directions option two": 1, "directions option 2": 1,
-                      "directions option three": 2, "directions option 3": 2][answer]
-        let cancel = answer == "cancel directions"
-        guard query != nil || option != nil || cancel else {
-            clearRequest()
-            return false
-        }
-        guard seen.insert(id).inserted else { return true }
+    private static func meters(_ item: MKMapItem, from origin: CLLocation) -> CLLocationDistance {
+        CLLocation(latitude: item.location.coordinate.latitude, longitude: item.location.coordinate.longitude).distance(from: origin)
+    }
+    /// Returns false for a verdict already handled or one arriving during a prompt.
+    @discardableResult func receive(_ intent: NavigationIntent, id: String) -> Bool {
+        guard !prompting, seen.insert(id).inserted else { return false }
         if seen.count > 256 { seen = [id] }
-        guard prepare() else { return true }
+        guard prepare() else { return false }
         let origin = choiceOrigin
-        let place = option.flatMap { index in
-            Date() < expires && choices.indices.contains(index) ? choices[index] : nil
-        }
+        var place: MKMapItem?
+        if case .choice(let index) = intent, Date() < expires, choices.indices.contains(index) { place = choices[index] }
         clearRequest()
         let epoch = generation
-        if cancel {
+        switch intent {
+        case .cancel:
             work = Task { await prompt("Navigation cancelled.") }
-        } else if let query {
+        case .directions(let query):
             work = Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -82,26 +89,45 @@ import UIKit
                     let origin = try await location()
                     let found = try await search(query, origin)
                     guard generation == epoch, !Task.isCancelled else { return }
-                    let sorted = found.filter { CLLocationCoordinate2DIsValid($0.location.coordinate) }.sorted {
-                        CLLocation(latitude: $0.location.coordinate.latitude, longitude: $0.location.coordinate.longitude).distance(from: origin) <
-                        CLLocation(latitude: $1.location.coordinate.latitude, longitude: $1.location.coordinate.longitude).distance(from: origin)
+                    let sorted = Array(found.filter { CLLocationCoordinate2DIsValid($0.location.coordinate) }
+                        .sorted { Self.meters($0, from: origin) < Self.meters($1, from: origin) }.prefix(12))
+                    guard !sorted.isEmpty else {
+                        await prompt("I couldn't find that place nearby. Please say the destination and town.")
+                        return
                     }
-                    let exact = sorted.filter { Self.normalized($0.name ?? "") == Self.normalized(query) }
-                    let candidates = exact.isEmpty ? sorted : exact
-                    var names = Set<String>()
-                    let groups = candidates.filter { names.insert(Self.normalized($0.name ?? "")).inserted }
-                    if !exact.isEmpty, let first = groups.first { await route(first, from: origin, epoch: epoch) }
-                    else if groups.isEmpty { await prompt("I couldn't find that place nearby. Please say the destination and town.") }
-                    else {
-                        choices = Array(groups.prefix(3)); expires = .distantPast
+                    let candidates = sorted.map {
+                        NavigationCandidate(name: $0.name ?? "Place", town: $0.addressRepresentations?.cityName ?? "",
+                                            miles: (Self.meters($0, from: origin) / 160.9344).rounded() / 10)
+                    }
+                    let verdict: NavigationMatch
+                    do { verdict = try await match(query, candidates) } catch {
+                        // Without the host's judgement only an identical name is safe to start.
+                        guard generation == epoch, !Task.isCancelled else { return }
+                        verdict = .matches(sorted.indices.filter { Self.normalized(sorted[$0].name ?? "") == Self.normalized(query) })
+                    }
+                    guard generation == epoch, !Task.isCancelled else { return }
+                    switch verdict {
+                    case .matches(let indices):
+                        // Branches of the requested place: the list is nearest first.
+                        if let nearest = indices.filter({ sorted.indices.contains($0) }).min() {
+                            await route(sorted[nearest], from: origin, epoch: epoch)
+                        } else {
+                            await prompt("I couldn't find that place nearby. Please say the destination and town.")
+                        }
+                    case .ask(let indices):
+                        let options = indices.filter { sorted.indices.contains($0) }.prefix(3)
+                        guard !options.isEmpty else {
+                            await prompt("I couldn't find that place nearby. Please say the destination and town.")
+                            return
+                        }
+                        choices = options.map { sorted[$0] }; expires = .distantPast
                         choiceOrigin = origin
-                        let labels = choices.enumerated().map { index, item in
-                            let name = item.name ?? "Place"
-                            let address = item.addressRepresentations?.cityName
-                            return "\(index + 1), \(name)\(address.map { " in " + $0 } ?? "")"
+                        let labels = options.enumerated().map { index, option in
+                            let town = candidates[option].town
+                            return "\(index + 1), \(candidates[option].name)\(town.isEmpty ? "" : " in " + town)"
                         }.joined(separator: "; ")
-                        await prompt("Which place did you mean? \(labels). Say directions option followed by its number.")
-                        if generation == epoch { expires = Date().addingTimeInterval(30) }
+                        await prompt("Which place did you mean? \(labels).")
+                        if generation == epoch { expires = Date().addingTimeInterval(60) }
                     }
                 } catch {
                     guard generation == epoch, !Task.isCancelled else { return }
@@ -115,10 +141,12 @@ import UIKit
                     }
                 }
             }
-        } else if let place, let origin {
-            work = Task { await route(place, from: origin, epoch: epoch) }
-        } else {
-            work = Task { await prompt("I don't have that directions option. Ask for directions again.") }
+        case .choice:
+            if let place, let origin {
+                work = Task { await route(place, from: origin, epoch: epoch) }
+            } else {
+                work = Task { await prompt("I no longer have those places. Ask for directions again.") }
+            }
         }
         return true
     }
