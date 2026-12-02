@@ -51,14 +51,20 @@ class FishCallbackTests(AioHTTPTestCase):
         self.bridge.db.commit()
         self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .3
         self.taken = []
+        self.acked = set()
         async def poll():  # the phone's results poll
             while True:
-                self.taken += self.bridge.claim_navigation('registered')
+                self.taken += self.take()
                 await asyncio.sleep(.01)
         if phone: self.phone = asyncio.create_task(poll())
 
+    def take(self):  # one poll and acknowledgment by the phone
+        offered = self.bridge.offered_navigation('registered')
+        return [o for o in offered if o['id'] not in self.acked and not self.acked.add(o['id'])
+                and self.bridge.acknowledge_navigation('registered', o['id'])]
+
     def queued(self):
-        return [json.loads(r[0]) for r in self.bridge.db.execute('SELECT intent FROM fish_navigation ORDER BY created')]
+        return [json.loads(r[0]) for r in self.bridge.db.execute('SELECT intent FROM fish_navigation WHERE intent IS NOT NULL ORDER BY created')]
 
     async def said(self, response):
         line = (await response.text()).splitlines()[0]
@@ -91,7 +97,7 @@ class FishCallbackTests(AioHTTPTestCase):
         body=self.body();body['messages']=[{'role':'user','content':'I need to get to Kessler rehab'}]
         for _ in range(2):  # the retry repeats the failure and never revives the route
             self.assertEqual(await self.said(await self.send(body)), NAVIGATION_UNDELIVERED)
-        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+        self.assertEqual(self.take(), [])
         self.assertEqual(self.executions, 0)
 
     async def test_a_slow_verdict_never_overrides_a_later_turn(self):
@@ -113,11 +119,70 @@ class FishCallbackTests(AioHTTPTestCase):
         await asyncio.sleep(.05)
         release.set()
         self.assertEqual(await self.said(await slow), '')
-        self.assertEqual(self.bridge.claim_navigation('registered'),
+        self.assertEqual(self.take(),
                          [{'id': self.bridge.db.execute("SELECT digest FROM fish_navigation WHERE state='delivered'").fetchone()[0],
                            'intent':'directions','destination':'Kessler Rehab'}])
-        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+        self.assertEqual(self.bridge.db.execute("SELECT state FROM fish_navigation WHERE intent LIKE '%Library%'").fetchone()[0], 'superseded')
+        self.assertEqual(self.take(), [])
         self.assertEqual(await self.said(await fast), '')
+
+    async def test_a_newer_turn_hides_an_older_verdict_before_its_own_is_known(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .5
+        release = asyncio.Event()
+        async def reply(asked):
+            if 'airport' in asked['latest_owner_turn']:
+                await release.wait()
+                return '{"intent":"directions","destination":"Airport"}'
+            return '{"intent":"directions","destination":"Library"}'
+        self.intent_reply = reply
+        first=self.body();first['messages']=[{'role':'user','content':'take me to the library'}]
+        older=asyncio.create_task(self.send(first))
+        while not self.bridge.offered_navigation('registered'): await asyncio.sleep(.01)
+        second=self.body();second['messages']=first['messages']+[{'role':'user','content':'actually the airport'}]
+        newer=asyncio.create_task(self.send(second))
+        while len(self.intent_questions)<2: await asyncio.sleep(.01)
+        # The airport turn has arrived but is still being read: the library is already withdrawn.
+        self.assertEqual(self.bridge.offered_navigation('registered'), [])
+        self.assertEqual(await self.said(await older), '')
+        release.set()
+        while not self.bridge.offered_navigation('registered'): await asyncio.sleep(.01)
+        self.assertEqual([t['destination'] for t in self.take()], ['Airport'])
+        self.assertEqual(await self.said(await newer), '')
+
+    async def test_a_verdict_is_reoffered_until_acknowledged_and_never_after_its_deadline(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .4
+        self.intent_reply = lambda asked: '{"intent":"directions","destination":"Kessler Rehab"}'
+        body=self.body();body['messages']=[{'role':'user','content':'Kessler rehab please'}]
+        waiting=asyncio.create_task(self.send(body))
+        while not self.bridge.offered_navigation('registered'): await asyncio.sleep(.01)
+        # A poll whose response was lost changes nothing: it is offered again.
+        offered=self.bridge.offered_navigation('registered')
+        self.assertEqual(self.bridge.offered_navigation('registered'), offered)
+        self.assertFalse(waiting.done())
+        self.assertTrue(self.bridge.acknowledge_navigation('registered', offered[0]['id']))
+        self.assertTrue(self.bridge.acknowledge_navigation('registered', offered[0]['id']))  # lost acknowledgment, retried
+        self.assertEqual(await self.said(await waiting), '')
+        await asyncio.sleep(.45)
+        self.assertEqual(self.bridge.offered_navigation('registered'), [])
+        self.assertFalse(self.bridge.acknowledge_navigation('registered', offered[0]['id']))
+
+    async def test_deadline_holds_without_the_callback_and_across_retries(self):
+        self.opt_in(phone=False)
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = 30
+        self.intent_reply = lambda asked: '{"intent":"directions","destination":"Kessler Rehab"}'
+        body=self.body();body['messages']=[{'role':'user','content':'Kessler rehab please'}]
+        waiting=asyncio.create_task(self.send(body))
+        while not self.bridge.offered_navigation('registered'): await asyncio.sleep(.01)
+        digest=self.bridge.offered_navigation('registered')[0]['id']
+        waiting.cancel()  # the callback process went away with the row still waiting
+        self.bridge.db.execute('UPDATE fish_navigation SET deadline=?',(time.time()-1,));self.bridge.db.commit()
+        self.assertEqual(self.bridge.offered_navigation('registered'), [])
+        self.assertFalse(self.bridge.acknowledge_navigation('registered', digest))
+        # A retry of the same turn gets no fresh deadline.
+        self.assertEqual(await self.said(await self.send(body)), NAVIGATION_UNDELIVERED)
+        self.assertEqual(self.bridge.offered_navigation('registered'), [])
 
     async def test_a_later_ordinary_turn_withdraws_undelivered_directions(self):
         self.opt_in(phone=False)
@@ -130,7 +195,7 @@ class FishCallbackTests(AioHTTPTestCase):
         second=self.body();second['messages']=first['messages']+[{'role':'user','content':'never mind, what time is it'}]
         self.assertIn('Hello from Hermes', await (await self.send(second)).text())
         self.assertEqual(await self.said(await waiting), '')
-        self.assertEqual(self.bridge.claim_navigation('registered'), [])
+        self.assertEqual(self.take(), [])
 
     async def test_the_whole_latest_turn_is_read(self):
         self.opt_in()
@@ -637,21 +702,29 @@ class IncomingFishTests(AioHTTPTestCase):
                    ('nav','native-nav','fish-nav',time.time()+60,0,1));db.commit()
         return db
 
-    async def test_results_hand_over_only_the_newest_waiting_verdict_once(self):
+    async def test_results_offer_the_current_verdict_until_the_phone_acknowledges(self):
         db=await self.start_navigation_session()
         now=time.time()
-        rows=[('expired',{'intent':'directions','destination':'Too late'},now-3,'expired'),
-              ('older',{'intent':'directions','destination':'Superseded'},now-2,'superseded'),
-              ('plain',{'intent':'none'},now-1,'none'),
-              ('new',{'intent':'directions','destination':'Kessler Rehab'},now,'waiting')]
+        rows=[('a'*64,{'intent':'directions','destination':'Too late'},now-3,'expired'),
+              ('b'*64,{'intent':'directions','destination':'Superseded'},now-2,'superseded'),
+              ('c'*64,{'intent':'directions','destination':'Kessler Rehab'},now,'waiting')]
         for digest,intent,created,state in rows:
-            db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?,?)',('nav',digest,json.dumps(intent),created,state))
+            db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)',('nav',digest,json.dumps(intent),created,state,now+30))
         db.execute('INSERT INTO fish_navigation_options VALUES(?,?,?)',('nav','["A","B"]',now+60));db.commit()
-        path='/v1/fish/sessions/fish-nav/results';owner={'Authorization':'Bearer owner-test'}
-        r=await self.client.get(path,headers=owner)
-        self.assertEqual((await r.json())['navigation'],[{'id':'new','intent':'directions','destination':'Kessler Rehab'}])
-        self.assertEqual((await (await self.client.get(path,headers=owner)).json())['navigation'],[])
+        path='/v1/fish/sessions/fish-nav/results';ack='/v1/fish/sessions/fish-nav/navigation/ack';owner={'Authorization':'Bearer owner-test'}
+        expected=[{'id':'c'*64,'intent':'directions','destination':'Kessler Rehab'}]
+        for _ in range(2):
+            self.assertEqual((await (await self.client.get(path,headers=owner)).json())['navigation'],expected)
+        self.assertEqual(self.app['fish_trial'].navigation_options('nav'),['A','B'])
+        self.assertEqual((await self.client.post(ack,json={'id':'c'*64})).status,401)
+        self.assertEqual((await self.client.post(ack,headers=owner,json={'id':'short'})).status,400)
+        self.assertEqual((await self.client.post(ack,headers=owner,json={'id':'b'*64})).status,409)
+        for _ in range(2):
+            self.assertEqual((await self.client.post(ack,headers=owner,json={'id':'c'*64})).status,204)
         self.assertEqual(self.app['fish_trial'].navigation_options('nav'),[])
+        db.execute('INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)',('nav','d'*64,None,now+1,'pending',0));db.commit()
+        self.assertEqual((await (await self.client.get(path,headers=owner)).json())['navigation'],[])
+        self.assertEqual((await self.client.post(ack,headers=owner,json={'id':'c'*64})).status,409)
 
     async def test_place_match_requires_device_auth_and_validates_the_model(self):
         from unittest.mock import AsyncMock, patch

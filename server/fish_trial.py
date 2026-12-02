@@ -165,7 +165,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         run_columns={r[1] for r in self.db.execute('PRAGMA table_info(fish_runs)')}
         if 'started' not in run_columns:self.db.execute('ALTER TABLE fish_runs ADD COLUMN started REAL DEFAULT 0')
         self.db.commit()
-        self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation(session TEXT,digest TEXT,intent TEXT,created REAL,state TEXT,PRIMARY KEY(session,digest))')
+        self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation(session TEXT,digest TEXT,intent TEXT,created REAL,state TEXT,deadline REAL DEFAULT 0,PRIMARY KEY(session,digest))')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_options(session TEXT PRIMARY KEY,options TEXT,expires REAL)')
         self.db.commit()
         self.runs={};self.created=[];self.session_locks={};self.intents={}
@@ -320,17 +320,36 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         if not row or row[1]<time.time() or row[2]:raise web.HTTPGone()
         self.db.execute("UPDATE fish_runs SET status='failed',response='That request was interrupted. Please check its outcome before repeating an action.' WHERE session=? AND status='pending' AND started<?",(row[0],time.time()-120));self.db.commit()
         rows=self.db.execute("SELECT d.nonce,r.status FROM fish_deferred d JOIN fish_runs r ON r.session=d.session AND r.digest=d.digest WHERE d.session=? AND d.claimed=0",(row[0],)).fetchall()
-        return web.json_response({'pending':any(r[1]=='pending' for r in rows),'ready':['[Hermes result '+r[0]+']' for r in rows if r[1] in ('done','failed')],'navigation':self.claim_navigation(row[0])},headers={'Cache-Control':'no-store'})
+        return web.json_response({'pending':any(r[1]=='pending' for r in rows),'ready':['[Hermes result '+r[0]+']' for r in rows if r[1] in ('done','failed')],'navigation':self.offered_navigation(row[0])},headers={'Cache-Control':'no-store'})
 
-    def claim_navigation(self, sid):
-        """Hand the phone the newest undelivered verdict, once. The callback
-        that produced it is still waiting, so nothing old can start a route."""
-        row=self.db.execute("SELECT digest,intent FROM fish_navigation WHERE session=? AND state='waiting' ORDER BY created DESC LIMIT 1",(sid,)).fetchone()
-        if not row:return []
-        claimed=self.db.execute("UPDATE fish_navigation SET state='delivered' WHERE session=? AND digest=? AND state='waiting'",(sid,row[0])).rowcount
-        if claimed:self.db.execute('DELETE FROM fish_navigation_options WHERE session=?',(sid,))
+    # A verdict is offered only while it is the owner's latest turn and its
+    # stored deadline has not passed. Both hold in either process, with or
+    # without the callback that produced it still running.
+    CURRENT_NAVIGATION = ("deadline>? AND NOT EXISTS (SELECT 1 FROM fish_navigation later "
+                          "WHERE later.session=fish_navigation.session AND later.created>fish_navigation.created)")
+
+    def offered_navigation(self, sid):
+        """The verdict the phone may act on. It is offered on every poll until
+        the phone acknowledges it, so a lost response loses nothing."""
+        row=self.db.execute("SELECT digest,intent FROM fish_navigation WHERE session=? AND state IN ('waiting','delivered') AND "+self.CURRENT_NAVIGATION,(sid,time.time())).fetchone()
+        return [{'id':row[0],**json.loads(row[1])}] if row else []
+
+    def acknowledge_navigation(self, sid, digest):
+        """The phone accepted this verdict. Repeating the call is harmless."""
+        now=time.time()
+        taken=self.db.execute("UPDATE fish_navigation SET state='delivered' WHERE session=? AND digest=? AND state='waiting' AND "+self.CURRENT_NAVIGATION,(sid,digest,now)).rowcount
+        if taken:self.db.execute('DELETE FROM fish_navigation_options WHERE session=?',(sid,))
         self.db.commit()
-        return [{'id':row[0],**json.loads(row[1])}] if claimed else []
+        return bool(taken or self.db.execute("SELECT 1 FROM fish_navigation WHERE session=? AND digest=? AND state='delivered' AND "+self.CURRENT_NAVIGATION,(sid,digest,now)).fetchone())
+
+    async def navigation_ack(self,request):
+        row=self.db.execute('SELECT id,expires,ended FROM fish_sessions WHERE fish_id=?',(request.match_info['session'],)).fetchone()
+        if not row or row[1]<time.time() or row[2]:raise web.HTTPGone()
+        data=await request.json()
+        digest=data.get('id') if isinstance(data,dict) else None
+        if not isinstance(digest,str) or len(digest)!=64:raise web.HTTPBadRequest()
+        if not self.acknowledge_navigation(row[0],digest):raise web.HTTPConflict(text='That request for directions is no longer current')
+        return web.Response(status=204)
 
     def navigation_options(self, sid):
         row=self.db.execute('SELECT options FROM fish_navigation_options WHERE session=? AND expires>?',(sid,time.time())).fetchone()
@@ -348,32 +367,36 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 intent=navigation_intent(await ask_model(http,self.config,question,float(self.config.get('FISH_NAVIGATION_SECONDS',3))),len(options))
         except (ClientError,asyncio.TimeoutError,ValueError,KeyError,IndexError,TypeError,AttributeError):
             intent={'intent':'none'}
-        # Turns are ordered by when the owner's turn arrived, not by when the
-        # model answered: a slow verdict never overrides a later turn.
+        # Turns are ordered by when they arrived, not by when the model
+        # answered: a slow verdict never overrides a later turn.
         later=self.db.execute('SELECT 1 FROM fish_navigation WHERE session=? AND created>?',(sid,arrived)).fetchone()
         state='none' if intent['intent']=='none' else 'superseded' if later else 'waiting'
-        self.db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=? AND state='waiting' AND created<?",(sid,arrived))
-        self.db.execute('INSERT OR IGNORE INTO fish_navigation VALUES(?,?,?,?,?)',(sid,digest,json.dumps(intent),arrived,state));self.db.commit()
+        self.db.execute('UPDATE fish_navigation SET intent=?,state=?,deadline=? WHERE session=? AND digest=?',
+                        (json.dumps(intent),state,time.time()+float(self.config.get('FISH_NAVIGATION_DELIVERY_SECONDS',6)),sid,digest));self.db.commit()
         return intent
 
     async def navigation_turn(self, sid, digest, history):
-        saved=self.db.execute('SELECT intent FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()
-        if saved:return json.loads(saved[0])
+        saved=self.db.execute('SELECT intent,created FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()
+        if saved and saved[0]:return json.loads(saved[0])
         key=(sid,digest)
         if key not in self.intents:
             if len(self.intents)>256:self.intents={k:t for k,t in self.intents.items() if not t.done()}
-            self.intents[key]=asyncio.create_task(self.classify_navigation(sid,digest,history,time.time()))
+            # Record the arrival before asking the model: from this moment
+            # every earlier undelivered request is out of date.
+            arrived=saved[1] if saved else time.time()
+            self.db.execute("INSERT OR IGNORE INTO fish_navigation(session,digest,created,state) VALUES(?,?,?,'pending')",(sid,digest,arrived))
+            self.db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=? AND state='waiting' AND created<?",(sid,arrived));self.db.commit()
+            self.intents[key]=asyncio.create_task(self.classify_navigation(sid,digest,history,arrived))
         return await asyncio.shield(self.intents[key])
 
     async def navigation_delivery(self, sid, digest):
-        """Wait for the phone to take the verdict. Returns what to say: nothing
-        once it has, or a plain failure so a request never vanishes silently."""
-        deadline=time.monotonic()+float(self.config.get('FISH_NAVIGATION_DELIVERY_SECONDS',6))
+        """Wait for the phone to accept the verdict. Returns what to say:
+        nothing once it has, or a plain failure so a request never vanishes."""
         while True:
-            state=self.db.execute('SELECT state FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()[0]
+            state,deadline=self.db.execute('SELECT state,deadline FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()
             if state=='expired':return NAVIGATION_UNDELIVERED
             if state!='waiting':return ''
-            if time.monotonic()>=deadline:
+            if time.time()>=deadline:
                 self.db.execute("UPDATE fish_navigation SET state='expired' WHERE session=? AND digest=? AND state='waiting'",(sid,digest));self.db.commit()
                 continue
             await asyncio.sleep(.1)
@@ -604,6 +627,7 @@ def install(app,config):
     app.router.add_post('/v1/fish/sessions/{session}/end',trial.end_session)
     app.router.add_get('/v1/fish/sessions/{session}/results',trial.results)
     app.router.add_post('/v1/fish/sessions/{session}/navigation/match',trial.resolve_navigation)
+    app.router.add_post('/v1/fish/sessions/{session}/navigation/ack',trial.navigation_ack)
     return trial
 
 if __name__=='__main__':

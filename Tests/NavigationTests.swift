@@ -52,6 +52,17 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(try FishVoiceTransport.placeMatch(Data(#"{"matches":[]}"#.utf8), count: 3), .matches([]))
         XCTAssertThrowsError(try FishVoiceTransport.placeMatch(Data(#"{"other":1}"#.utf8), count: 3))
     }
+    @MainActor func testOfferedVerdictIsLeftUnacknowledgedWhenItCannotBeActedOn() {
+        func takes(closed: Bool = false, silenced: Bool = false, prompting: Bool = false, version: Int? = 1, handled: Bool = false) -> Bool {
+            FishVoiceTransport.takesNavigation(closed: closed, silenced: silenced, prompting: prompting, version: version, handled: handled)
+        }
+        XCTAssertTrue(takes())
+        XCTAssertFalse(takes(closed: true))
+        XCTAssertFalse(takes(silenced: true))
+        XCTAssertFalse(takes(prompting: true))
+        XCTAssertFalse(takes(version: nil))
+        XCTAssertFalse(takes(handled: true))
+    }
     @MainActor func testWithoutHostJudgementOnlyAnIdenticalNameStarts() async {
         struct Offline: Error {}
         let opened = expectation(description: "identical name opened")

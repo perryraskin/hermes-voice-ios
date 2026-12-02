@@ -23,6 +23,7 @@ struct FishSessionToken:Decodable {
     private let resultDelivery = NavigationResultDelivery()
     private var lastUserSpeech=Date.distantPast
     private var promptPollUntil=Date.distantPast
+    private var handledNavigation=Set<String>()
     private var muteChanging=false
     private var connectionReady=false
     private var microphoneStarting=false
@@ -137,10 +138,27 @@ struct FishSessionToken:Decodable {
         guard !closed, Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:identity == room.localParticipant.identity,version:token?.navigation_version) else { return }
         promptPollUntil=Date().addingTimeInterval(10)
     }
-    private func receiveNavigation(_ verdicts:[NavigationVerdict]) {
-        guard !closed, !navigationSilenced, session?.navigation.prompting != true, token?.navigation_version == 1 else { return }
+    /// Whether an offered verdict may be acted on now. One that cannot is left
+    /// unacknowledged, so the host offers it again or tells the owner it failed.
+    static func takesNavigation(closed:Bool,silenced:Bool,prompting:Bool,version:Int?,handled:Bool) -> Bool {
+        !closed && !silenced && !prompting && version == 1 && !handled
+    }
+    private func receiveNavigation(_ verdicts:[NavigationVerdict]) async {
         for verdict in verdicts {
-            guard let intent=NavigationIntent(kind:verdict.intent,destination:verdict.destination,option:verdict.option) else { continue }
+            guard Self.takesNavigation(closed:closed,silenced:navigationSilenced,prompting:session?.navigation.prompting == true,version:token?.navigation_version,handled:handledNavigation.contains(verdict.id)),
+                  let intent=NavigationIntent(kind:verdict.intent,destination:verdict.destination,option:verdict.option),
+                  let token else { continue }
+            // Acknowledge first: the host confirms this is still the owner's
+            // latest request, and only then does anything start.
+            var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/navigation/ack"))
+            request.httpMethod="POST";request.timeoutInterval=5
+            request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")
+            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            request.httpBody=try? JSONSerialization.data(withJSONObject:["id":verdict.id])
+            guard let (_,response)=try? await PrivateHTTP.data(for:request),let status=(response as? HTTPURLResponse)?.statusCode else { continue }
+            if status == 409 { handledNavigation.insert(verdict.id);continue }
+            guard status == 204,Self.takesNavigation(closed:closed,silenced:navigationSilenced,prompting:session?.navigation.prompting == true,version:token.navigation_version,handled:handledNavigation.contains(verdict.id)) else { continue }
+            handledNavigation.insert(verdict.id)
             session?.receiveNavigationIntent(id:"fish:" + verdict.id,intent:intent)
         }
     }
@@ -210,7 +228,7 @@ struct FishSessionToken:Decodable {
                     if status==404 || status==410 { return }
                     guard status==200,!self.closed else { continue }
                     let results=try JSONDecoder().decode(DeferredResults.self,from:data)
-                    self.receiveNavigation(results.navigation ?? [])
+                    await self.receiveNavigation(results.navigation ?? [])
                     guard !self.closed else { return }
                     if results.pending || !results.ready.isEmpty {
                         try await self.room.localParticipant.publish(data:Data("{\"type\":\"user.activity\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
