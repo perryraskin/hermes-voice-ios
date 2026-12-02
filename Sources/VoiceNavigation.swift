@@ -65,7 +65,8 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     }
     static func searchPlaces(_ query: String, _ origin: CLLocation,
                              within region: @escaping (String, CLLocation, CLLocationDistance) async throws -> [MKMapItem]) async throws -> [MKMapItem] {
-        let tasks = searchWidths.map { width in Task { @MainActor in try await region(query, origin, width) } }
+        try Task.checkCancellation()
+        let tasks = searchWidths.map { width in Task { @MainActor in try Task.checkCancellation(); return try await region(query, origin, width) } }
         var found: [MKMapItem] = [], seen = Set<String>(), failure: Error?, answered = false
         for task in tasks {
             do {
@@ -88,8 +89,23 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
         request.naturalLanguageQuery = query
         request.region = MKCoordinateRegion(center: origin.coordinate, latitudinalMeters: width, longitudinalMeters: width)
         request.regionPriority = .required
+        try Task.checkCancellation()
         let search = MKLocalSearch(request: request)
-        return try await withTaskCancellationHandler { try await search.start().mapItems } onCancel: { search.cancel() }
+        // Starting, finishing and cancelling all happen on the main actor, so a cancel
+        // can never fall between the check and the start and be lost.
+        var waiting: CheckedContinuation<[MKMapItem], Error>?
+        func finish(_ result: Result<[MKMapItem], Error>) { waiting?.resume(with: result); waiting = nil }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                waiting = continuation
+                search.start { response, error in
+                    Task { @MainActor in finish(response.map { .success($0.mapItems) } ?? .failure(error ?? NavigationFailure.location)) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in search.cancel(); finish(.failure(CancellationError())) }
+        }
     }
     static func directions(from origin: CLLocation, to place: CLLocationCoordinate2D, placeID: String?) -> URL {
         var url = URLComponents(string: "https://maps.apple.com/directions")!

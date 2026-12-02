@@ -76,6 +76,22 @@ final class NavigationTests: XCTestCase {
         do { _ = try await request.value; XCTFail("A cancelled search has no result") } catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertEqual(stopped, started)
     }
+    @MainActor func testRequestSupersededBeforeSearchingStartsNoSearch() async {
+        let origin = CLLocation(latitude: 40.8, longitude: -74.2)
+        var started = 0
+        let request = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await VoiceNavigation.searchPlaces("Kessler", origin) { _, _, _ in started += 1; return [] }
+        }
+        do { _ = try await request.value; XCTFail("A cancelled search has no result") } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertEqual(started, 0)
+        // The real Apple search is not started either: this returns at once, without the network.
+        let real = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await VoiceNavigation.searchRegion("Kessler", origin, 5000)
+        }
+        do { _ = try await real.value; XCTFail("A cancelled search has no result") } catch { XCTAssertTrue(error is CancellationError) }
+    }
     @MainActor func testOlderHostsAreSentNoMorePlacesThanTheyAccept() throws {
         XCTAssertEqual(FishVoiceTransport.candidateLimit(nil), 12)
         XCTAssertEqual(FishVoiceTransport.candidateLimit(50), 50)
