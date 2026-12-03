@@ -58,6 +58,7 @@ struct WeatherFinalTurn {
     private struct Segment {
         let id: String
         var text: String?
+        var rawText: String?
         var date: Date
     }
     private var segments: [Segment] = []
@@ -65,7 +66,7 @@ struct WeatherFinalTurn {
     mutating func started(id: String, now: Date = .now) {
         guard !segments.contains(where: { $0.id == id }) else { return }
         segments.removeAll { now.timeIntervalSince($0.date) > 12 }
-        segments.append(Segment(id: id, text: nil, date: now))
+        segments.append(Segment(id: id, text: nil, rawText: nil, date: now))
         if segments.count > 6 { segments.removeFirst() }
     }
 
@@ -75,8 +76,9 @@ struct WeatherFinalTurn {
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else { return false }
         started(id: id, now: now)
-        guard let index = segments.firstIndex(where: { $0.id == id }),
-              segments[index].text != normalized else { return false }
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return false }
+        segments[index].rawText = text
+        guard segments[index].text != normalized else { return false }
         segments[index].text = normalized
         segments[index].date = now
         return index == segments.indices.last
@@ -86,17 +88,22 @@ struct WeatherFinalTurn {
         matchingFinalID(ownerTurn, now: now) != nil
     }
 
-    func matchingFinalID(_ ownerTurn: String, now: Date = .now) -> String? {
-        let target = Self.normalize(ownerTurn)
+    func matchingFinalID(_ ownerTurn: String, now: Date = .now, preservingPunctuation: Bool = false) -> String? {
+        let target = preservingPunctuation ? Self.speechText(ownerTurn) : Self.normalize(ownerTurn)
         guard !target.isEmpty else { return nil }
         var suffix = ""
         for segment in segments.reversed() {
-            guard let text = segment.text, now.timeIntervalSince(segment.date) <= 12 else { return nil }
+            let text = preservingPunctuation ? segment.rawText.map(Self.speechText) : segment.text
+            guard let text, now.timeIntervalSince(segment.date) <= 12 else { return nil }
             suffix = suffix.isEmpty ? text : text + " " + suffix
             if suffix == target { return segments.last?.id }
             if !target.hasSuffix(" " + suffix) { return nil }
         }
         return nil
+    }
+
+    private static func speechText(_ text: String) -> String {
+        text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func normalize(_ text: String) -> String {

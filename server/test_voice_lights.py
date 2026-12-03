@@ -19,94 +19,107 @@ BARS = 'light.tv_light_bars'
 
 
 class LightIntentTests(unittest.TestCase):
-    def test_an_earlier_target_is_never_used_after_a_correction(self):
-        speech = 'Turn on the bedroom lamp, no, the living room'
-        wrong = dict(intent='lights', action='on', target='bedroom lamp')
-        right = dict(wrong, target='living room')
-        self.assertEqual(parse_lights(wrong, speech)['action'], 'clarify')
-        self.assertEqual(parse_lights(right, speech)['target'], 'living room')
+    WRITE_VARIANTS = (
+        dict(intent='lights', action='on', target='bedroom lamp'),
+        dict(intent='lights', action='off', target='bedroom lamp'),
+        dict(intent='lights', action='dim', target='bedroom lamp', percent=40),
+    )
+    SCHEDULES = (
+        'At 7 p.m., turn on the bedroom lamp', 'At 7pm turn on the bedroom lamp',
+        'At ten thirty turn off the bedroom lamp', 'At nine turn off the bedroom lamp',
+        'Turn on the bedroom lamp in ten minutes', 'Turn on the bedroom lamp in 10 minutes',
+        'Turn off the bedroom lamp at ten thirty', 'Wait five minutes then turn off the bedroom lamp',
+        'Give it ten minutes and turn off the bedroom lamp', 'Every night turn on the bedroom lamp',
+        'Every morning, turn on the bedroom lamp', 'Each evening turn on the bedroom lamp',
+        'At sunset turn on the bedroom lamp', 'At dusk turn on the bedroom lamp',
+        'At bedtime turn on the bedroom lamp', 'At half six turn on the bedroom lamp',
+        'In the morning turn on the bedroom lamp', 'In the evening turn on the bedroom lamp',
+        'Monday turn on the bedroom lamp', 'Friday, turn on the bedroom lamp',
+        'Saturday morning, turn on the bedroom lamp', 'Tonite turn on the bedroom lamp',
+        'Overnight turn on the bedroom lamp', 'Soon turn on the bedroom lamp',
+        'Sometime turn on the bedroom lamp', 'Every night, dim the bedroom lamp to 40 percent',
+        'Turn off the bedroom lamp tonight', 'Tomorrow after breakfast turn off the bedroom lamp',
+        'Next Thursday at dinner turn on the bedroom lamp', 'Turn off the bedroom lamp at quarter to midnight',
+        'Turn off the bedroom lamp in an hour', 'Turn off the bedroom lamp until six',
+        'Turn off the bedroom lamp for a bit', 'Dim the bedroom lamp over ten minutes',
+    )
+    UNSAFE = (
+        'Turn on the bedroom lamp, no, the living room', 'Turn on the bedroom lamp, wait, the kitchen',
+        'Turn on the bedroom lamp, the living room instead', 'Turn on the bedroom lamp, oh, make it the kitchen',
+        'Turn on the bedroom lamp, scratch that, the kitchen', 'Turn on the bedroom lamp. Actually, don’t.',
+        'Turn on the bedroom lamp, I mean turn off the bedroom lamp', 'Dim the bedroom lamp to 30 percent, no, 40 percent',
+        'Lock the front door and turn on the bedroom lamp', 'Lock the door, turn off the bedroom lamp',
+        'Unlock the front door. Turn on the bedroom lamp', 'Unlock the door, dim the bedroom lamp to 40 percent',
+        'Switch on the porch; turn off the bedroom lamp', 'Turn on the bedroom lamp as well as the hot plate',
+        'Turn on the bedroom lamp and then turn it back off', 'Porch on, bedroom lamp off',
+        'Dim the kitchen light to 30 percent and the bedroom lamp to 40 percent',
+        '“Turn on the bedroom lamp”', '"Turn off the bedroom lamp"', 'He said turn on the bedroom lamp',
+        'She told me to turn off the bedroom lamp', 'The phrase was turn on the bedroom lamp',
+        'Remind me to turn on the bedroom lamp', 'What if I turn on the bedroom lamp',
+        'Should I turn on the bedroom lamp', 'Maybe turn on the bedroom lamp',
+        'When I get home turn off the bedroom lamp', 'If it gets dark turn on the bedroom lamp',
+        'Is it possible to turn on the bedroom lamp', 'Can you turn on the bedroom lamp?',
+        'Can you turn on the bedroom lamp', 'Is the bedroom lamp on?',
+        'Don’t turn on the bedroom lamp', 'Do not turn on the bedroom lamp',
+        'Never turn off the bedroom lamp', 'Turn on the bedroom lamp, not the other one',
+        'Raise the bedroom lamp 40 percent', 'Lower the bedroom lamp by 40 percent',
+        'Dim the bedroom lamp slowly', 'Turn off the bedroom lamp, no rush',
+        'Turn on the living room lamps. Thanks, no rush',
+    )
 
-    def test_a_later_target_requires_a_real_quote(self):
-        value = dict(intent='lights', action='on', target='bedroom lamp')
-        self.assertEqual(parse_lights(value, 'Turn on the kitchen light')['action'], 'clarify')
-        self.assertEqual(parse_lights(value, "Turn on the bedroom lamp. Actually, don't.")['action'], 'clarify')
+    def test_schedules_speak_a_refusal_even_if_classifier_labels_them_as_immediate(self):
+        for speech in self.SCHEDULES:
+            for value in (*self.WRITE_VARIANTS, dict(intent='lights', action='schedule')):
+                with self.subTest(speech=speech, action=value['action']):
+                    self.assertEqual(parse_lights(value, speech)['action'], 'schedule')
 
-    def test_a_postfixed_correction_cannot_keep_the_earlier_target(self):
-        earlier = dict(intent='lights', action='on', target='bedroom lamp')
-        self.assertEqual(parse_lights(earlier, 'Turn on the bedroom lamp, the living room instead')['action'],
-                         'clarify')
+    def test_other_non_plain_turns_never_authorize_writes_even_with_a_bad_model_verdict(self):
+        for speech in self.UNSAFE:
+            for value in self.WRITE_VARIANTS:
+                with self.subTest(speech=speech, action=value['action']):
+                    self.assertIn(parse_lights(value, speech)['action'], ('unsupported', 'schedule', 'cancel'))
 
-    def test_bare_side_or_number_correction_never_acts_on_the_first_target(self):
-        self.assertEqual(parse_lights(dict(intent='lights', action='on', target='left lamp'),
-                                     'Turn on the left lamp, right')['action'], 'clarify')
-        self.assertEqual(parse_lights(dict(intent='lights', action='off', target='lamp two'),
-                                     'Turn off lamp two, three')['action'], 'clarify')
+    def test_timed_porch_request_cannot_write_even_when_the_target_and_action_match(self):
+        value = dict(intent='lights', action='on', target='porch light')
+        self.assertEqual(parse_lights(value, 'Turn on the porch light at seven')['action'], 'schedule')
+        self.assertEqual(parse_lights(value, 'At seven turn on the porch light')['action'], 'schedule')
 
-    def test_unambiguous_level_only_correction_can_keep_the_target(self):
-        speech = 'Dim the TV light bars to 30 percent, no, 50 percent'
-        result = parse_lights(dict(intent='lights', action='dim', target='TV light bars', percent=50), speech)
-        self.assertEqual(result['percent'], 50)
+    def test_model_target_cannot_hide_a_second_clause_or_temporal_suffix(self):
+        for target in ('bedroom lamp and the hallway lamp', 'bedroom lamp not the kitchen',
+                       'bedroom lamp at midnight', 'bedroom lamp seven p.m.'):
+            with self.subTest(target=target):
+                self.assertNotEqual(parse_lights(dict(intent='lights', action='on', target=target),
+                                                 'Turn on the ' + target)['action'], 'on')
 
-    def test_a_corrected_action_cannot_keep_the_old_direction(self):
-        earlier = dict(intent='lights', action='on', target='TV light bars')
-        self.assertEqual(parse_lights(earlier, 'Turn on the bedroom lamp, no, turn off the TV light bars')['action'],
-                         'clarify')
+    def test_plain_commands_must_agree_with_model_action_and_target(self):
+        for speech, action, target in (
+                ('Turn on the bedroom lamp', 'on', 'bedroom lamp'),
+                ('Please turn off the living room lamps.', 'off', 'living room lamps'),
+                ('Switch the bedroom lamp off', 'off', 'bedroom lamp'),
+                ('Turn the TV light bars on now', 'on', 'TV light bars')):
+            with self.subTest(speech=speech):
+                value = dict(intent='lights', action=action, target=target)
+                self.assertEqual(parse_lights(value, speech)['action'], action)
+                self.assertEqual(parse_lights(dict(value, target='living room'), speech)['action'], 'unsupported')
+                self.assertEqual(parse_lights(dict(value, action='off' if action == 'on' else 'on'),
+                                              speech)['action'], 'unsupported')
 
-    def test_unrecognized_model_action_cannot_turn_a_future_request_into_a_write(self):
-        value = dict(intent='lights', action='off', target='bedroom lamp')
-        for speech in ('Turn on the bedroom lamp in ten minutes',
-                       'In 10 minutes turn off the bedroom lamp',
-                       'At nine turn off the bedroom lamp',
-                       'Wait five minutes then turn off the bedroom lamp',
-                       'Give it ten minutes and turn off the bedroom lamp',
-                       'When I get home turn off the bedroom lamp'):
-            self.assertEqual(parse_lights(value, speech)['action'], 'clarify', speech)
-
-    def test_read_only_wording_cannot_be_misclassified_as_a_write(self):
-        value = dict(intent='lights', action='on', target='bedroom lamp')
-        self.assertEqual(parse_lights(value, 'Is the bedroom lamp on?')['action'], 'clarify')
-        self.assertEqual(parse_lights(dict(value, action='state'),
-                                     'Tell me if the bedroom lamp is on')['action'], 'state')
-
-    def test_independent_actions_do_not_get_collapsed_to_the_last_one(self):
-        value = dict(intent='lights', action='off', target='TV light bars')
-        self.assertEqual(parse_lights(value, 'Turn on the bedroom lamp and turn off the TV light bars')['action'],
-                         'clarify')
-
-    def test_non_lighting_action_in_a_compound_request_cannot_trigger_a_write(self):
-        value = dict(intent='lights', action='on', target='bedroom lamp')
-        self.assertEqual(parse_lights(value, 'Lock the front door and turn on the bedroom lamp')['action'],
-                         'clarify')
-
-    def test_brightness_requires_an_absolute_single_target_request(self):
-        value = dict(intent='lights', action='dim', target='kitchen light', percent=50)
-        for speech in ('Raise the kitchen light 50 percent',
-                       'Lower the kitchen light by 50 percent',
-                       'Dim the bedroom light to 30 percent, no, lower by 50 percent the kitchen light',
-                       'Dim the bedroom light to 30 percent, the kitchen light to 50 percent',
-                       'Dim the bedroom light to 30 percent and the kitchen light to 50 percent'):
-            self.assertEqual(parse_lights(value, speech)['action'], 'clarify', speech)
-
-    def test_no_rush_is_not_a_target_correction(self):
-        value = dict(intent='lights', action='on', target='living room lamps')
-        self.assertEqual(parse_lights(value, 'Turn on the living room lamps. Thanks, no rush')['action'], 'on')
-
-    def test_choice_only_inherits_a_spoken_clarification(self):
-        value = dict(intent='lights', action='on', target='the left one', choice=True)
-        self.assertEqual(parse_lights(value, 'The left one')['action'], 'clarify')
-        pending = dict(action='off', scope=[LEFT, RIGHT])
-        followup = parse_lights(value, 'The left one', pending)
-        self.assertEqual((followup['action'], followup['scope']), ('off', [LEFT, RIGHT]))
-
-    def test_dim_uses_the_spoken_level_including_number_words(self):
+    def test_dim_is_absolute_and_matches_the_spoken_level(self):
         value = dict(intent='lights', action='dim', target='TV light bars', percent=35)
-        self.assertEqual(parse_lights(value, 'Dim the TV light bars to thirty-five percent')['percent'], 35)
-        self.assertEqual(parse_lights(value, 'Dim the TV light bars to thirty percent')['action'], 'clarify')
+        for speech in ('Dim the TV light bars to thirty-five percent', 'Set the TV light bars to 35%'):
+            self.assertEqual(parse_lights(value, speech)['percent'], 35)
+        for level in (-1, 101, True, '35', None, 40):
+            self.assertEqual(parse_lights(dict(value, percent=level),
+                                          'Dim the TV light bars to 35 percent')['action'], 'unsupported')
 
-    def test_dim_range_and_type(self):
-        for level in (-1, 101, True, '30', None):
-            value = dict(intent='lights', action='dim', target='TV light bars', percent=level)
-            self.assertEqual(parse_lights(value, 'Dim the TV light bars to 30 percent')['action'], 'clarify')
+    def test_bare_selection_or_assent_cannot_authorize_a_write(self):
+        for speech in ('the left one', 'both', 'yes', 'the living room'):
+            self.assertEqual(parse_lights(dict(intent='lights', action='on', target=speech, choice=True),
+                                          speech)['action'], 'unsupported')
+
+    def test_status_remains_read_only(self):
+        value = dict(intent='lights', action='state', target='bedroom lamp')
+        self.assertEqual(parse_lights(value, 'Tell me if the bedroom lamp is on')['action'], 'state')
 
 
 class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
@@ -186,44 +199,30 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
         return await self.ha.answer(dict(action=action, target=target, **fields), lambda: True)
 
     async def test_on_off_dim_and_state(self):
-        self.assertIn('on', (await self.act('on', 'living room lamps'))[0])
+        self.assertIn('on', (await self.act('on', 'living room lamps')))
         self.assertEqual(self.writes[-1], ('switch', 'turn_on', {'entity_id': [LEFT, RIGHT]}))
-        self.assertIn('off', (await self.act('off', 'bedroom lamp'))[0])
+        self.assertIn('off', (await self.act('off', 'bedroom lamp')))
         self.assertEqual(self.writes[-1], ('light', 'turn_off', {'entity_id': [BED]}))
-        self.assertIn('30 percent', (await self.act('dim', 'TV light bars', percent=30))[0])
+        self.assertIn('30 percent', (await self.act('dim', 'TV light bars', percent=30)))
         self.assertEqual(self.writes[-1], ('light', 'turn_on', {'entity_id': [BARS], 'brightness_pct': 30}))
-        self.assertIn('on', (await self.act('state', 'TV light bars'))[0])
+        self.assertIn('on', (await self.act('state', 'TV light bars')))
         self.assertEqual(len(self.writes), 3)
 
     async def test_room_and_noun_can_be_spoken_in_either_order(self):
-        answer, clarify = await self.act('state', 'the lights in the bedroom')
-        self.assertFalse(clarify)
+        answer = await self.act('state', 'the lights in the bedroom')
         self.assertIn('Master Bedroom Lamp', answer)
         self.assertEqual(self.writes, [])
 
-    async def test_bare_selection_without_offered_choices_cannot_choose_a_global_light(self):
-        answer, _ = await self.act('on', 'the left one')
-        self.assertEqual(answer, 'Which light did you mean?')
-        _, empty_choices = await self.act('on', 'the reading lamp')
-        self.assertEqual(empty_choices, [])
-        await self.act('on', 'the left one', scope=empty_choices)
+    async def test_bare_selection_without_a_new_command_cannot_choose_a_light(self):
+        for target in ('the left one', 'the one on the right', 'both'):
+            answer = await self.act('on', target)
+            self.assertIn('Which light?', answer)
         self.assertEqual(self.writes, [])
-
-    async def test_clarification_is_scoped_to_offered_lights(self):
-        _, choices = await self.act('on', 'living room lamp')
-        self.assertEqual(choices, [LEFT, RIGHT])
-        await self.act('on', 'bedroom lamp', scope=choices)
-        self.assertEqual(self.writes, [])
-        await self.act('on', 'the left one', scope=choices)
-        self.assertEqual(self.writes, [('switch', 'turn_on', {'entity_id': [LEFT]})])
-        await self.act('off', 'both', scope=choices)
-        self.assertEqual(self.writes[-1], ('switch', 'turn_off', {'entity_id': [LEFT, RIGHT]}))
 
     async def test_ambiguous_and_unknown_ask_without_writes(self):
         for target in ('living room lamp', 'the lights', 'kitchen light'):
-            answer, clarify = await self.act('on', target)
-            self.assertIsNotNone(clarify, (target, answer))
-            self.assertTrue(answer.endswith('?'))
+            answer = await self.act('on', target)
+            self.assertIn('Which light?', answer)
         self.assertEqual(self.writes, [])
 
     async def test_forbidden_devices_are_never_called(self):
@@ -248,13 +247,13 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
             db = app['fish_trial'].db
             db.execute(
                 'INSERT INTO fish_sessions(id,native_id,fish_id,expires,ended,navigation_version,lights_version) '
-                'VALUES(?,?,?,?,?,?,?)', ('bridge', 'owner', 'fish-session', time.time()+60, 0, 1, 1)
+                'VALUES(?,?,?,?,?,?,?)', ('bridge', 'owner', 'fish-session', time.time()+60, 0, 1, 2)
             )
             db.commit()
             callback = FishTrial(config)
             device_token = {'Authorization': 'Bearer device-test'}
             callback_token = {'Authorization': 'Bearer callback-test'}
-            speech = 'Turn on the bedroom lamp, no, the living room lamps'
+            speech = 'Turn on the living room lamps'
             body = {'session_id': 'fish-session', 'fishaudio_extra_body': {'bridge_session': 'bridge'},
                     'messages': [{'role': 'user', 'content': speech}]}
             ack_path = '/v1/fish/sessions/fish-session/lights/ack'
@@ -288,6 +287,11 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
                         async with http.post(device.make_url(ack_path), headers=device_token, json={'id': digest}) as response:
                             return response.status
 
+                    db.execute("UPDATE fish_sessions SET lights_version=1")
+                    db.commit()
+                    self.assertEqual(await claim(), 410)
+                    db.execute("UPDATE fish_sessions SET lights_version=2")
+                    db.commit()
                     self.assertEqual(sorted(await asyncio.gather(claim(), claim())), [204, 409])
                     self.assertEqual(self.writes, [('switch', 'turn_on', {'entity_id': [LEFT, RIGHT]})])
                     async with await offer as response:
@@ -327,8 +331,21 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('Which light', clarification)
                     self.assertEqual(len(self.writes), 1)
                     receipt = await answer_turn('The left one',
-                                                 dict(intent='lights', action='on', target='the left one', choice=True))
+                                                 dict(intent='lights', action='off', target='the left one'))
+                    self.assertIn('one direct light command', receipt)
+                    self.assertEqual(len(self.writes), 1)
+
+                    scheduled = await answer_turn('At 7 p.m., turn off the living room lamp left',
+                                                   dict(intent='lights', action='off', target='living room lamp left'))
+                    self.assertIn("I can't schedule lights yet.", scheduled)
+                    self.assertEqual(len(self.writes), 1)
+
+                    corrected = await answer_turn('Turn off the bedroom lamp, no, turn off the living room lamp left',
+                                                   dict(intent='lights', action='off', target='living room lamp left'))
+                    self.assertIn('one direct light command', corrected)
+                    self.assertEqual(len(self.writes), 1)
+
+                    receipt = await answer_turn('Turn off the living room lamp left',
+                                                 dict(intent='lights', action='off', target='living room lamp left'))
                     self.assertIn('Living Room Lamp (L): off.', receipt)
                     self.assertEqual(self.writes[-1], ('switch', 'turn_off', {'entity_id': [LEFT]}))
-                    context = json.loads(classifier.call_args.args[2].split('\n\n')[-1])
-                    self.assertEqual(context['pending_lights'], {'action': 'off'})

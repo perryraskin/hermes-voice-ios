@@ -20,6 +20,18 @@ final class FishLightsTests: XCTestCase {
                                       transcripts: transcripts))
     }
 
+    func testQuotesAndQuestionsCannotMatchAnUnquotedCommand() {
+        var final = WeatherFinalTurn()
+        var delivery = FishLightDelivery()
+        let command = FishLightVerdict(id: "same-words", ownerTurn: "Turn on the bedroom lamp")
+        final.receive(id: "quoted", text: "“Turn on the bedroom lamp”", isFinal: true, isOwner: true)
+        XCTAssertFalse(delivery.claim(command, transcripts: final))
+        final.receive(id: "question", text: "Turn on the bedroom lamp?", isFinal: true, isOwner: true)
+        XCTAssertFalse(delivery.claim(command, transcripts: final))
+        final.receive(id: "command", text: command.ownerTurn, isFinal: true, isOwner: true)
+        XCTAssertTrue(delivery.claim(command, transcripts: final))
+    }
+
     func testNewPartialInvalidatesAnOlderFinal() {
         var transcripts = WeatherFinalTurn()
         var delivery = FishLightDelivery()

@@ -277,7 +277,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         navigation_version = int(data.get('navigation_version') == '1' and not call)
         weather_version = int(navigation_version == 1 and data.get('weather_version') == '1')
         reminder_version = int(navigation_version == 1 and data.get('reminder_version') == '1')
-        lights_version = int(navigation_version == 1 and data.get('lights_version') == '1' and self.lights.ready)
+        lights_version = 2 if navigation_version == 1 and data.get('lights_version') == '2' and self.lights.ready else 0
         if navigation_version:
             self.db.execute('UPDATE fish_sessions SET navigation_version=1,weather_version=?,reminder_version=?,lights_version=? WHERE id=?',
                             (weather_version,reminder_version,lights_version,sid));self.db.commit()
@@ -488,7 +488,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             'SELECT id,expires,ended,lights_version,call_id FROM fish_sessions WHERE fish_id=?',
             (request.match_info['session'],)
         ).fetchone()
-        if not row or row[1] <= time.time() or row[2] or row[3] != 1 or row[4]:
+        if not row or row[1] <= time.time() or row[2] or row[3] != 2 or row[4]:
             raise web.HTTPGone()
         try:
             data = await request.json()
@@ -519,34 +519,17 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 "WHERE id=:sid AND ended=0 AND expires>:now)", key
             ).fetchone())
 
-        answer, scope = await self.lights.answer(json.loads(claimed[0]), active)
+        answer = await self.lights.answer(json.loads(claimed[0]), active)
         with self.db:
             if active():
-                updated = self.db.execute(
+                self.db.execute(
                     "UPDATE fish_runs SET status='done',response=? WHERE session=? AND digest=? AND status='pending'",
                     (answer, row[0], digest)
-                ).rowcount
-                if updated and scope is not None:
-                    self.db.execute("UPDATE fish_navigation SET intent=json_set(intent,'$.clarification_scope',json(?)) "
-                                    "WHERE session=? AND digest=?", (json.dumps(scope), row[0], digest))
+                )
             else:
                 self.db.execute("UPDATE fish_runs SET status='failed',response=? WHERE session=? AND digest=?",
                                 (LIGHTS_UNCERTAIN, row[0], digest))
         return web.Response(status=204)
-
-    def pending_lights(self, sid, digest, arrived):
-        previous = self.db.execute(
-            "SELECT n.intent,n.created,d.claimed FROM fish_navigation n "
-            "LEFT JOIN fish_deferred d ON d.session=n.session AND d.digest=n.digest "
-            "WHERE n.session=? AND n.rowid<(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?) "
-            "ORDER BY n.rowid DESC LIMIT 1", (sid, sid, digest)
-        ).fetchone()
-        if previous and previous[0] and previous[2] and arrived-previous[1] < 45:
-            intent = json.loads(previous[0])
-            if intent['intent'] == 'lights' and 'clarification_scope' in intent and intent['action'] != 'clarify':
-                return {'scope': intent['clarification_scope'],
-                        **{k: intent[k] for k in ('action', 'percent') if k in intent}}
-        return None
 
     async def navigation_ack(self,request):
         row=self.db.execute('SELECT id,expires,ended FROM fish_sessions WHERE fish_id=?',(request.match_info['session'],)).fetchone()
@@ -581,12 +564,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 "ORDER BY n.rowid DESC LIMIT 1", (sid, sid, digest)).fetchone()
             pending = bool(previous and previous[0] and previous[2] and arrived-previous[1] < 45)
             context['pending_reminder_time'] = pending
-        pending_lights = None
         if lights_enabled:
             prompt += '\n'+LIGHTS_INTENT_PROMPT
-            pending_lights = self.pending_lights(sid, digest, arrived)
-            context['pending_lights'] = ({k: v for k, v in pending_lights.items() if k != 'scope'}
-                                         if pending_lights else None)
         question=prompt+'\n\n'+json.dumps(context,ensure_ascii=False)
         try:
             async with ClientSession() as http:
@@ -594,7 +573,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 value = model_json(content) or {}
                 weather = parse_weather_intent(value) if weather_enabled else None
                 reminder = parse_reminder(value, history[-1]['content'], pending) if reminder_enabled else None
-                lights = parse_lights(value, history[-1]['content'], pending_lights) if lights_enabled else None
+                lights = parse_lights(value, history[-1]['content']) if lights_enabled else None
                 if lights:
                     lights['owner_turn'] = history[-1]['content']
                 intent = lights or reminder or ({**weather, 'owner_turn':history[-1]['content']} if weather else
@@ -721,7 +700,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         if navigation == 1 and not call:
             # Fish speculative callbacks are disabled. Weather, reminders and
             # lights also require a matching owner-final transcript before ACK.
-            intent = await self.navigation_turn(sid,digest,history,weather_enabled=weather == 1,reminder_enabled=reminder == 1, lights_enabled=lights == 1)
+            intent = await self.navigation_turn(sid,digest,history,weather_enabled=weather == 1,reminder_enabled=reminder == 1, lights_enabled=lights == 2)
             if intent['intent'] != 'none':
                 failure = {'weather': WEATHER_UNDELIVERED, 'lights': LIGHTS_UNDELIVERED, **dict.fromkeys(REMINDER_KINDS, REMINDER_UNDELIVERED)}.get(
                     intent['intent'], NAVIGATION_UNDELIVERED)

@@ -26,7 +26,7 @@ struct FishLightDelivery {
     private var finalizedTurns = Set<String>()
 
     mutating func claim(_ verdict: FishLightVerdict, transcripts: WeatherFinalTurn) -> Bool {
-        guard !sent.contains(verdict.id), let finalID = transcripts.matchingFinalID(verdict.ownerTurn),
+        guard !sent.contains(verdict.id), let finalID = transcripts.matchingFinalID(verdict.ownerTurn, preservingPunctuation: true),
               finalizedTurns.insert(finalID).inserted else { return false }
         sent.insert(verdict.id)
         return true
@@ -76,7 +76,7 @@ struct FishLightDelivery {
             body["navigation_version"] = "1"
             body["weather_version"] = "1"
             body["reminder_version"] = "1"
-            body["lights_version"] = "1"
+            body["lights_version"] = "2"
         }
         if let voice = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voice.isEmpty {
             body["voice_id"] = voice
@@ -179,7 +179,7 @@ struct FishLightDelivery {
         // the app ask sooner whether it was a request for directions.
         guard !closed else { return }
         let isOwner = identity == room.localParticipant.identity
-        if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 1 {
+        if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 2 {
             if weatherFinal.receive(id: id, text: text, isFinal: isFinal, isOwner: isOwner) {
                 cancelWeather()
             }
@@ -250,7 +250,7 @@ struct FishLightDelivery {
     }
 
     private func receiveLights(_ verdicts: [FishLightVerdict], token: FishSessionToken) {
-        guard !closed, !navigationSilenced, token.lights_version == 1,
+        guard !closed, !navigationSilenced, token.lights_version == 2,
               lightsTask == nil, let verdict = verdicts.first else { return }
         lightsTask = Task {
             defer { lightsTask = nil }
@@ -357,7 +357,7 @@ struct FishLightDelivery {
         guard !closed else { return }
         if identity==room.localParticipant.identity {
             lastUserSpeech=Date()
-            if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 1 { weatherFinal.started(id: id) }
+            if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 2 { weatherFinal.started(id: id) }
         }
         session?.receiveFishTranscript(id:id,role:identity==room.localParticipant.identity ? "You":"Hermes",text:text)
     }
