@@ -11,6 +11,26 @@ struct FishSessionToken:Decodable {
     let navigation_candidates:Int?
     let weather_version:Int?
     let reminder_version:Int?
+    let lights_version:Int?
+}
+
+struct FishLightVerdict: Decodable {
+    let id: String
+    let ownerTurn: String
+
+    enum CodingKeys: String, CodingKey { case id, ownerTurn = "owner_turn" }
+}
+
+struct FishLightDelivery {
+    private var sent = Set<String>()
+    private var finalizedTurns = Set<String>()
+
+    mutating func claim(_ verdict: FishLightVerdict, transcripts: WeatherFinalTurn) -> Bool {
+        guard !sent.contains(verdict.id), let finalID = transcripts.matchingFinalID(verdict.ownerTurn),
+              finalizedTurns.insert(finalID).inserted else { return false }
+        sent.insert(verdict.id)
+        return true
+    }
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
@@ -30,6 +50,8 @@ struct FishSessionToken:Decodable {
     private lazy var weather = VoiceWeather.live()
     private lazy var reminders = VoiceReminders()
     private var reminderTask: Task<Void, Never>?
+    private var lightsTask: Task<Void, Never>?
+    private var lightsDelivery = FishLightDelivery()
     private let reminderDelivery = ReminderTurnDelivery()
     private var weatherFinal = WeatherFinalTurn()
     private var weatherTask: Task<Void, Never>?
@@ -54,6 +76,7 @@ struct FishSessionToken:Decodable {
             body["navigation_version"] = "1"
             body["weather_version"] = "1"
             body["reminder_version"] = "1"
+            body["lights_version"] = "1"
         }
         if let voice = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voice.isEmpty {
             body["voice_id"] = voice
@@ -134,6 +157,7 @@ struct FishSessionToken:Decodable {
         closed=true; resultTask?.cancel(); resultTask=nil; meter?.invalidate(); meter=nil
         cancelWeather()
         reminderTask?.cancel()
+        lightsTask?.cancel()
         await NavigationAudioCoordinator.teardown(disconnect: { await self.room.disconnect() }, quiesce: {
             if Self.currentAudioOwner==self.audioOwner {
                 Self.currentAudioOwner=nil
@@ -155,7 +179,7 @@ struct FishSessionToken:Decodable {
         // the app ask sooner whether it was a request for directions.
         guard !closed else { return }
         let isOwner = identity == room.localParticipant.identity
-        if token?.weather_version == 1 || token?.reminder_version == 1 {
+        if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 1 {
             if weatherFinal.receive(id: id, text: text, isFinal: isFinal, isOwner: isOwner) {
                 cancelWeather()
             }
@@ -223,6 +247,23 @@ struct FishSessionToken:Decodable {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         guard let (_, response) = try? await PrivateHTTP.data(for: request) else { return nil }
         return (response as? HTTPURLResponse)?.statusCode
+    }
+
+    private func receiveLights(_ verdicts: [FishLightVerdict], token: FishSessionToken) {
+        guard !closed, !navigationSilenced, token.lights_version == 1,
+              lightsTask == nil, let verdict = verdicts.first else { return }
+        lightsTask = Task {
+            defer { lightsTask = nil }
+            guard !closed, !navigationSilenced, !Task.isCancelled,
+                  lightsDelivery.claim(verdict, transcripts: weatherFinal) else { return }
+            var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/lights/ack"))
+            request.httpMethod = "POST"
+            request.timeoutInterval = 8
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: ["id": verdict.id])
+            _ = try? await PrivateHTTP.data(for: request)
+        }
     }
 
     private func receiveWeather(_ verdicts: [WeatherVerdict], token: FishSessionToken) {
@@ -316,7 +357,7 @@ struct FishSessionToken:Decodable {
         guard !closed else { return }
         if identity==room.localParticipant.identity {
             lastUserSpeech=Date()
-            if token?.weather_version == 1 || token?.reminder_version == 1 { weatherFinal.started(id: id) }
+            if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 1 { weatherFinal.started(id: id) }
         }
         session?.receiveFishTranscript(id:id,role:identity==room.localParticipant.identity ? "You":"Hermes",text:text)
     }
@@ -349,15 +390,17 @@ struct FishSessionToken:Decodable {
         let navigation: [NavigationVerdict]?
         let weather: [WeatherVerdict]
         let reminders: [ReminderVerdict]
+        let lights: [FishLightVerdict]
 
         init(from decoder: Decoder) throws {
-            enum Key: String, CodingKey { case pending, ready, navigation, weather, reminders }
+            enum Key: String, CodingKey { case pending, ready, navigation, weather, reminders, lights }
             let fields = try decoder.container(keyedBy: Key.self)
             pending = try fields.decode(Bool.self, forKey: .pending)
             ready = try fields.decode([String].self, forKey: .ready)
             navigation = try fields.decodeIfPresent([NavigationVerdict].self, forKey: .navigation)
             weather = (try? fields.decode([WeatherVerdict].self, forKey: .weather)) ?? []
             reminders = (try? fields.decode([ReminderVerdict].self, forKey: .reminders)) ?? []
+            lights = (try? fields.decode([FishLightVerdict].self, forKey: .lights)) ?? []
         }
     }
     private func watchResults(_ token:FishSessionToken) {
@@ -380,6 +423,7 @@ struct FishSessionToken:Decodable {
                     guard !self.closed else { return }
                     self.receiveWeather(results.weather, token: token)
                     self.receiveReminders(results.reminders, token: token)
+                    self.receiveLights(results.lights, token: token)
                     if results.pending || !results.ready.isEmpty {
                         try await self.room.localParticipant.publish(data:Data("{\"type\":\"user.activity\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
                     }
@@ -402,6 +446,7 @@ struct FishSessionToken:Decodable {
         guard !closed else { return };closed=true;resultTask?.cancel();resultTask=nil;meter?.invalidate();meter=nil
         cancelWeather()
         reminderTask?.cancel()
+        lightsTask?.cancel()
         let token=self.token
         Task {
             try? await room.localParticipant.publish(data:Data("{\"type\":\"user.hangup\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
