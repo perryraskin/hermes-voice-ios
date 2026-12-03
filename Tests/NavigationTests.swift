@@ -1,18 +1,101 @@
 import XCTest
 import CoreLocation
 import MapKit
+import UIKit
 @testable import HermesVoice
 
 final class NavigationTests: XCTestCase {
+    @MainActor func testCarPlayReceivesNativeDrivingDirectionsToTheSelectedPlace() async throws {
+        let origin = CLLocation(latitude: 40.8, longitude: -74.2)
+        let name = "FedEx Office Print & Ship Center"
+        let selected = Self.place(name, 40.81)
+        let farther = Self.place(name, 40.9)
+        let carPlayScene = try XCTUnwrap(UIApplication.shared.connectedScenes.first)
+        let dispatched = expectation(description: "CarPlay received the directions request")
+        let nav = VoiceNavigation(location: { origin }, search: { _, _ in
+            [farther, selected]
+        }, match: { _, _ in .matches([0, 1]) }, open: { route in
+            await NavigationMaps.open(route, carPlayScene: carPlayScene, nativeOpen: { item, options, scene in
+                XCTAssertTrue(scene === carPlayScene)
+                XCTAssertEqual(options[MKLaunchOptionsDirectionsModeKey] as? String, MKLaunchOptionsDirectionsModeDriving)
+                XCTAssertTrue(item === selected)
+                XCTAssertEqual(item.name, name)
+                XCTAssertEqual(item.location.coordinate.latitude, 40.81)
+                XCTAssertEqual(item.location.coordinate.longitude, -74.2)
+                dispatched.fulfill()
+                return true
+            }, openURL: { _, _ in
+                XCTFail("A successful named handoff should finish routing")
+                return false
+            })
+        }, say: { _ in XCTFail("The directions request failed") })
+
+        nav.receive(.directions("FedEx Office"), id: "carplay")
+        await fulfillment(of: [dispatched], timeout: 2)
+    }
+
+    @MainActor func testBothCarPlayAttemptsFailThenIPhoneReceivesTheNamedBranchWithoutAPlaceID() async throws {
+        let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
+        let selected = Self.place("FedEx Office Print & Ship Center", 40.81)
+        let route = NavigationDirections(origin: origin, destination: selected)
+        let carPlayScene = try XCTUnwrap(UIApplication.shared.connectedScenes.first)
+
+        for iPhoneOpened in [true, false] {
+            var attempts: [String] = []
+            let opened = await NavigationMaps.open(route, carPlayScene: carPlayScene, nativeOpen: { item, options, scene in
+                attempts.append(scene == nil ? "iPhone map item" : "CarPlay map item")
+                if let scene { XCTAssertTrue(scene === carPlayScene) }
+                XCTAssertTrue(item === selected)
+                XCTAssertEqual(item.name, "FedEx Office Print & Ship Center")
+                XCTAssertEqual(item.location.coordinate.latitude, 40.81)
+                XCTAssertEqual(item.location.coordinate.longitude, -74.2)
+                XCTAssertEqual(options[MKLaunchOptionsDirectionsModeKey] as? String, MKLaunchOptionsDirectionsModeDriving)
+                return scene == nil && iPhoneOpened
+            }, openURL: { url, scene in
+                attempts.append("CarPlay link")
+                XCTAssertTrue(scene === carPlayScene)
+                XCTAssertEqual(url.scheme, "maps")
+                XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems, [
+                    URLQueryItem(name: "daddr", value: "40.81,-74.2"),
+                    URLQueryItem(name: "dirflg", value: "d"),
+                ])
+                return false
+            })
+            XCTAssertEqual(opened, iPhoneOpened)
+            XCTAssertEqual(attempts, ["CarPlay map item", "CarPlay link", "iPhone map item"])
+        }
+    }
+
+    @MainActor func testCarPlayBackupStaysOnCarPlayIfTheNamedHandoffIsRejected() async throws {
+        let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
+        let route = NavigationDirections(origin: origin, destination: Self.place("Library", 40.81))
+        let carPlayScene = try XCTUnwrap(UIApplication.shared.connectedScenes.first)
+        var attempts: [String] = []
+
+        let opened = await NavigationMaps.open(route, carPlayScene: carPlayScene, nativeOpen: { _, _, scene in
+            XCTAssertTrue(scene === carPlayScene)
+            attempts.append("CarPlay map item")
+            return false
+        }, openURL: { url, scene in
+            XCTAssertTrue(scene === carPlayScene)
+            XCTAssertEqual(url.scheme, "maps")
+            attempts.append("CarPlay link")
+            return true
+        })
+
+        XCTAssertTrue(opened)
+        XCTAssertEqual(attempts, ["CarPlay map item", "CarPlay link"])
+    }
+
     /// Perry's case: several Kessler locations plus an unrelated place. The host
     /// says which results are the requested place; the nearest of those opens.
     @MainActor func testHostVerdictOpensNearestMatchingBranchOnce() async throws {
         let session = VoiceSession()
         session.showConversationFixture()
         defer { session.end() }
-        var opened: [URL] = []
+        var opened: [MKMapItem] = []
         var asked: [(String, [NavigationCandidate])] = []
-        let dispatched = expectation(description: "Maps received the navigation URL")
+        let dispatched = expectation(description: "Maps received the selected branch")
         let origin = CLLocation(latitude: 40.8, longitude: -74.2)
         session.navigation = VoiceNavigation(location: { origin }, search: { _, _ in
             [Self.place("Kessler Institute for Rehabilitation", 41.0), Self.place("Kessler Diner", 40.805),
@@ -21,7 +104,18 @@ final class NavigationTests: XCTestCase {
             asked.append((query, candidates))
             // Nearest first: diner, 40.81, 40.9, 41.0. Every Kessler rehab site matches; the diner does not.
             return .matches([1, 2, 3])
-        }, open: { opened.append($0); dispatched.fulfill(); return true }, say: { _ in })
+        }, open: { directions in
+            await NavigationMaps.open(directions, carPlayScene: nil, nativeOpen: { item, options, scene in
+                XCTAssertNil(scene)
+                XCTAssertEqual(options[MKLaunchOptionsDirectionsModeKey] as? String, MKLaunchOptionsDirectionsModeDriving)
+                opened.append(item)
+                dispatched.fulfill()
+                return true
+            }, openURL: { _, _ in
+                XCTFail("A map item without a place ID should use the native iPhone handoff")
+                return false
+            })
+        }, say: { _ in })
         session.receiveNavigationIntent(id: "nav-1", intent: .directions("Kessler Rehab Center"))
         session.receiveNavigationIntent(id: "nav-1", intent: .directions("Kessler Rehab Center"))
         await fulfillment(of: [dispatched], timeout: 2)
@@ -31,14 +125,10 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(asked.first?.1.map(\.name), ["Kessler Diner", "Kessler Institute for Rehabilitation",
                                                     "Kessler Rehabilitation Center", "Kessler Institute for Rehabilitation"])
         XCTAssertEqual(asked.first?.1.map(\.miles), asked.first?.1.map(\.miles).sorted())
-        let url = try XCTUnwrap(opened.first)
-        let parameters = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(url.host, "maps.apple.com")
-        XCTAssertEqual(url.path, "/directions")
-        XCTAssertEqual(parameters?.first { $0.name == "source" }?.value, "40.8,-74.2")
-        XCTAssertEqual(parameters?.first { $0.name == "destination" }?.value, "40.81,-74.2")
-        XCTAssertEqual(parameters?.first { $0.name == "mode" }?.value, "driving")
-        XCTAssertEqual(parameters?.first { $0.name == "start" }?.value, "3")
+        let item = try XCTUnwrap(opened.first)
+        XCTAssertEqual(item.name, "Kessler Institute for Rehabilitation")
+        XCTAssertEqual(item.location.coordinate.latitude, 40.81)
+        XCTAssertEqual(item.location.coordinate.longitude, -74.2)
     }
     /// Apple's search returns a sample, not every branch: a wide search can omit the
     /// branch next door. Every distance is searched and the results are merged.
@@ -100,15 +190,40 @@ final class NavigationTests: XCTestCase {
         let old = Data(#"{"session_id":"s","transport":"livekit","livekit_url":"wss://x","token":"t","navigation_version":1}"#.utf8)
         XCTAssertNil(try JSONDecoder().decode(FishSessionToken.self, from: old).navigation_candidates)
     }
-    @MainActor func testDirectionsNameThePlaceNotOnlyItsCoordinates() throws {
-        let origin = CLLocation(latitude: 40.8, longitude: -74.2), place = CLLocationCoordinate2D(latitude: 40.81, longitude: -74.2)
-        let named = VoiceNavigation.directions(from: origin, to: place, placeID: "I521E602783BA9605")
-        let items = URLComponents(url: named, resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(items?.first { $0.name == "destination-place-id" }?.value, "I521E602783BA9605")
-        XCTAssertEqual(items?.first { $0.name == "destination" }?.value, "40.81,-74.2")
-        XCTAssertEqual(items?.first { $0.name == "start" }?.value, "3")
-        XCTAssertFalse(VoiceNavigation.directions(from: origin, to: place, placeID: nil).absoluteString.contains("place-id"))
+    @MainActor func testIPhoneLinkCarriesTheSelectedPlacesIDAndExactCoordinate() async throws {
+        let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
+        let place = IdentifiedNavigationPlace(location: CLLocation(latitude: 40.81, longitude: -74.2), address: nil)
+        place.name = "Named branch"
+        let route = NavigationDirections(origin: origin, destination: place)
+        let placeID = try XCTUnwrap(place.identifier)
+        var attempts: [String] = []
+
+        for linkOpened in [true, false] {
+            attempts.removeAll()
+            let opened = await NavigationMaps.open(route, carPlayScene: nil, nativeOpen: { item, _, scene in
+                XCTAssertNil(scene)
+                XCTAssertTrue(item === place)
+                XCTAssertEqual(item.name, "Named branch")
+                attempts.append("iPhone map item")
+                return true
+            }, openURL: { url, scene in
+                XCTAssertNil(scene)
+                XCTAssertEqual(url.host, "maps.apple.com")
+                XCTAssertEqual(url.path, "/directions")
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(items?.first { $0.name == "destination-place-id" }?.value, placeID.rawValue)
+                XCTAssertEqual(items?.first { $0.name == "destination" }?.value, "40.81,-74.2")
+                XCTAssertEqual(items?.first { $0.name == "start" }?.value, "3")
+                XCTAssertEqual(items?.first { $0.name == "source" }?.value, "40.8,-74.2")
+                XCTAssertEqual(items?.first { $0.name == "mode" }?.value, "driving")
+                attempts.append("iPhone link")
+                return linkOpened
+            })
+            XCTAssertTrue(opened)
+            XCTAssertEqual(attempts, linkOpened ? ["iPhone link"] : ["iPhone link", "iPhone map item"])
+        }
     }
+
     @MainActor func testHostVerdictsDecodeWithoutAnyPhraseMatching() throws {
         let data = Data(#"{"pending":false,"ready":[],"navigation":[{"id":"a","intent":"directions","destination":" Kessler Rehab "},{"id":"b","intent":"choice","option":2},{"id":"c","intent":"cancel"},{"id":"d","intent":"choice","option":0},{"id":"e","intent":"directions","destination":" "},{"id":"f","intent":"other"}]}"#.utf8)
         let verdicts = try XCTUnwrap(JSONDecoder().decode(FishVoiceTransport.DeferredResults.self, from: data).navigation)
@@ -137,8 +252,8 @@ final class NavigationTests: XCTestCase {
         let opened = expectation(description: "identical name opened")
         let exact = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
             [Self.place("Other Place", 40.805), Self.place("The Library", 40.9), Self.place("Library", 40.81)]
-        }, match: { _, _ in throw Offline() }, open: { url in
-            XCTAssertTrue(url.absoluteString.contains("destination=40.81,-74.2")); opened.fulfill(); return true
+        }, match: { _, _ in throw Offline() }, open: { directions in
+            XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.81); opened.fulfill(); return true
         }, say: { _ in XCTFail("An identical name needs no prompt") })
         exact.receive(.directions("library"), id: "a")
         await fulfillment(of: [opened], timeout: 2)
@@ -270,8 +385,8 @@ final class NavigationTests: XCTestCase {
         let nav = VoiceNavigation(location: { CLLocation(latitude:40.8,longitude:-74.2) },
             search: { _, _ in [Self.place("First Library",40.81), Self.place("Second Library",40.82)] },
             match: { _, _ in .ask([0, 1]) },
-            open: { url in
-                XCTAssertTrue(url.absoluteString.contains("destination=40.82,-74.2"))
+            open: { directions in
+                XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.82)
                 opens += 1; opened.fulfill(); return true
             }, say: { _ in
                 await withCheckedContinuation { completion = $0; speaking.fulfill() }
@@ -328,8 +443,8 @@ final class NavigationTests: XCTestCase {
         let dispatched = expectation(description: "Maps received the selected place")
         let nav = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
             [Self.place("Kessler Rehabilitation Center", 40.81), Self.place("Kessler Institute", 40.82)]
-        }, match: { _, _ in .ask([0, 1]) }, open: { url in
-            XCTAssertTrue(url.absoluteString.contains("destination=40.82,-74.2"))
+        }, match: { _, _ in .ask([0, 1]) }, open: { directions in
+            XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.82)
             opened += 1; dispatched.fulfill(); return true
         }, say: { prompts.append($0); choice.fulfill() })
         XCTAssertTrue(nav.receive(.directions("Kessler"), id: "a"))
@@ -373,4 +488,8 @@ final class NavigationTests: XCTestCase {
         XCTAssertFalse(opened)
         XCTAssertTrue(prompt.contains("location"))
     }
+}
+
+private final class IdentifiedNavigationPlace: MKMapItem {
+    override var identifier: MKMapItem.Identifier? { MKMapItem.Identifier(rawValue: "I521E602783BA9605") }
 }

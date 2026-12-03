@@ -24,6 +24,38 @@ struct NavigationCandidate: Equatable { let name: String; let town: String; let 
 /// Indices into the candidates, which are ordered nearest first.
 enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
 
+struct NavigationDirections {
+    let origin: CLLocationCoordinate2D
+    let destination: MKMapItem
+
+    private var destinationCoordinate: String {
+        let coordinate = destination.location.coordinate
+        return "\(coordinate.latitude),\(coordinate.longitude)"
+    }
+
+    var iPhoneURL: URL? {
+        guard let placeID = destination.identifier?.rawValue else { return nil }
+        var url = URLComponents(string: "https://maps.apple.com/directions")!
+        url.queryItems = [
+            URLQueryItem(name: "source", value: "\(origin.latitude),\(origin.longitude)"),
+            URLQueryItem(name: "destination", value: destinationCoordinate),
+            URLQueryItem(name: "destination-place-id", value: placeID),
+            URLQueryItem(name: "mode", value: "driving"),
+            URLQueryItem(name: "start", value: "3"),
+        ]
+        return url.url!
+    }
+
+    var carPlayFallbackURL: URL {
+        var url = URLComponents(string: "maps://")!
+        url.queryItems = [
+            URLQueryItem(name: "daddr", value: destinationCoordinate),
+            URLQueryItem(name: "dirflg", value: "d"),
+        ]
+        return url.url!
+    }
+}
+
 /// One router per shared voice session. Only host verdicts on completed owner turns enter here.
 @MainActor final class VoiceNavigation {
     typealias Search = (String, CLLocation) async throws -> [MKMapItem]
@@ -31,7 +63,7 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     private let location: () async throws -> CLLocation
     private let search: Search
     private let match: Match
-    private let open: (URL) async -> Bool
+    private let open: (NavigationDirections) async -> Bool
     private let say: (String) async -> Void
     var prepare: () -> Bool = { true }
     var finish: () async -> Void = {}
@@ -43,10 +75,10 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     private var generation = UUID()
 
     init(location: @escaping () async throws -> CLLocation, search: @escaping Search, match: @escaping Match,
-         open: @escaping (URL) async -> Bool, say: @escaping (String) async -> Void) {
+         open: @escaping (NavigationDirections) async -> Bool, say: @escaping (String) async -> Void) {
         self.location = location; self.search = search; self.match = match; self.open = open; self.say = say
     }
-    static func live(match: @escaping Match, open: @escaping (URL) async -> Bool = NavigationMaps.open,
+    static func live(match: @escaping Match, open: @escaping (NavigationDirections) async -> Bool = NavigationMaps.open,
                      say: @escaping (String) async -> Void) -> VoiceNavigation {
         let locator = NavigationLocation()
         return VoiceNavigation(location: { try await locator.current() }, search: searchPlaces, match: match,
@@ -106,15 +138,6 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
         } onCancel: {
             Task { @MainActor in search.cancel(); finish(.failure(CancellationError())) }
         }
-    }
-    static func directions(from origin: CLLocation, to place: CLLocationCoordinate2D, placeID: String?) -> URL {
-        var url = URLComponents(string: "https://maps.apple.com/directions")!
-        url.queryItems = [URLQueryItem(name: "source", value: "\(origin.coordinate.latitude),\(origin.coordinate.longitude)"),
-                          URLQueryItem(name: "destination", value: "\(place.latitude),\(place.longitude)")]
-            // The place itself, so Maps shows its name and details rather than a bare address.
-            + (placeID.map { [URLQueryItem(name: "destination-place-id", value: $0)] } ?? [])
-            + [URLQueryItem(name: "mode", value: "driving"), URLQueryItem(name: "start", value: "3")]
-        return url.url!
     }
     private static func meters(_ item: MKMapItem, from origin: CLLocation) -> CLLocationDistance {
         CLLocation(latitude: item.location.coordinate.latitude, longitude: item.location.coordinate.longitude).distance(from: origin)
@@ -210,10 +233,10 @@ enum NavigationMatch: Equatable { case matches([Int]), ask([Int]) }
     }
     private func route(_ item: MKMapItem, from origin: CLLocation, epoch: UUID) async {
         guard epoch == generation, !Task.isCancelled else { return }
-        let url = Self.directions(from: origin, to: item.location.coordinate, placeID: item.identifier?.rawValue)
+        let directions = NavigationDirections(origin: origin.coordinate, destination: item)
         await finish()
         guard epoch == generation, !Task.isCancelled else { return }
-        let success = await open(url)
+        let success = await open(directions)
         guard epoch == generation else { return }
         if !success { await prompt("I couldn't open driving directions in Apple Maps from this session.") }
     }
@@ -277,15 +300,38 @@ enum NavigationFailure: Error { case permission, location }
 }
 
 @MainActor enum NavigationMaps {
+    typealias NativeOpen = @MainActor (MKMapItem, [String: Any], UIScene?) async -> Bool
     static weak var scene: UIScene?
-    static func open(_ url: URL) async -> Bool {
-        if let scene {
-            return await withCheckedContinuation { continuation in
-                let options = UIScene.OpenExternalURLOptions(); options.universalLinksOnly = true
-                scene.open(url, options: options) { continuation.resume(returning: $0) }
+
+    static func open(_ directions: NavigationDirections) async -> Bool {
+        await open(directions, carPlayScene: scene, nativeOpen: { item, options, scene in
+            await withCheckedContinuation { continuation in
+                item.openInMaps(launchOptions: options, from: scene) { continuation.resume(returning: $0) }
             }
+        }, openURL: { url, scene in
+            if let scene {
+                return await withCheckedContinuation { continuation in
+                    scene.open(url, options: nil) { continuation.resume(returning: $0) }
+                }
+            }
+            return await UIApplication.shared.open(url, options: [.universalLinksOnly: true])
+        })
+    }
+
+    static func open(_ directions: NavigationDirections, carPlayScene: UIScene?, nativeOpen: NativeOpen,
+                     openURL: (URL, UIScene?) async -> Bool) async -> Bool {
+        let options = [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving]
+        // The original search result carries the branch's name, coordinate, and any Apple place identity.
+        if let carPlayScene {
+            if await nativeOpen(directions.destination, options, carPlayScene) { return true }
+            // Preserve the scene handoff for head units that reject the named MapKit request.
+            if await openURL(directions.carPlayFallbackURL, carPlayScene) { return true }
         }
-        return await UIApplication.shared.open(url, options: [.universalLinksOnly: true])
+        if let url = directions.iPhoneURL, await openURL(url, nil) {
+            return true
+        }
+        // A coordinate-only link has no place identity. Use the map item on the phone in that case.
+        return await nativeOpen(directions.destination, options, nil)
     }
 }
 
