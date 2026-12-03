@@ -45,7 +45,6 @@ class TimerIntentTests(unittest.TestCase):
                                   ('ten minutes', 'set a timer for ten minutes or so'),
                                   ('ten minutes', 'set a timer for one hundred ten minutes'),
                                   ('ten minutes', 'set a timer for minus ten minutes'),
-                                  ('five minutes', 'set a timer for five minutes, no, fifteen'),
                                   ('ten minutes', 'set a timer for ten minutes, then ten more'),
                                   ('ten minutes', 'set a timer for ten minutes plus five'),
                                   ('5 minutes', 'set a timer for 5 minutes not 10'),
@@ -55,6 +54,77 @@ class TimerIntentTests(unittest.TestCase):
             with self.subTest(extracted=extracted, spoken=spoken):
                 self.assertIsNone(parse_timer({'intent': 'timer_set', 'duration': extracted}, spoken, False)['seconds'])
         self.assertIsNone(parse_timer({'intent': 'timer_duration', 'duration': '10 minutes'}, '10 minutes', False))
+
+
+    def test_last_stated_duration_wins_even_if_model_extracted_the_first(self):
+        for speech, first, seconds in [
+            ('Set a timer for ten minutes. No, fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes. Actually fifteen.', 'ten minutes', 900),
+            ('Set a timer for ten minutes, wait, fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes, I mean fifteen', 'ten minutes', 900),
+            ('Set a ten-minute timer. No, fifteen.', 'ten-minute', 900),
+            ('Set a timer for ten minutes. No, fifteen. Thanks.', 'ten minutes', 900),
+            ('Set a timer for ten minutes, no wait, fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes — no, fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes, make it fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes, no, make it fifteen', 'ten minutes', 900),
+            ('Set a timer for ten minutes, no, make it a fifteen-minute timer', 'ten minutes', 900),
+            ('Set a timer for ten minutes. No, set a timer for fifteen minutes.', 'ten minutes', 900),
+            ('Set a timer for ten minutes. Fifteen minutes.', 'ten minutes', 900),
+            ('Set a timer for ten minutes. Fifteen.', 'ten minutes', 900),
+            ('Set a timer for ten minutes, fifteen minutes.', 'ten minutes', 900),
+            ('Set a timer for ten minutes fifteen minutes', 'ten minutes', 900),
+            ('Set a timer for ten minutes. Wait, fifteen seconds.', 'ten minutes', 15),
+            ('Set a timer for ten minutes. No, fifteen, actually twenty.', 'ten minutes', 1200),
+            ('Set a timer for ten minutes. No, five seconds. I mean fifteen.', 'ten minutes', 15),
+            ('Set a timer for one hour and twenty minutes. Actually 30 minutes.', 'one hour and twenty minutes', 1800),
+            ('Set a timer for ten. Actually five minutes.', 'ten', 300),
+        ]:
+            with self.subTest(speech=speech):
+                for extraction in (first, None):
+                    value = {'intent': 'timer_set', 'duration': extraction}
+                    self.assertEqual(parse_timer(value, speech, False),
+                                     {'intent': 'timer_set', 'owner_turn': speech, 'seconds': seconds})
+
+    def test_unresolved_correction_never_uses_older_duration(self):
+        for first, speech in [
+            ('ten minutes', 'Set a timer for ten minutes. No, fifteen or twenty.'),
+            ('ten minutes', 'Set a timer for ten minutes. Wait, a little longer.'),
+            ('ten minutes', 'Set a timer for ten minutes. Actually…'),
+            ('ten minutes', 'Set a timer for ten minutes, wait or fifteen'),
+            ('an hour', 'Set a timer for an hour fifteen'),
+            ('3 minutes', 'Set a timer for 3 minutes 30'),
+            ('a minute', 'Set a timer for a minute thirty'),
+            ('two hours', 'Set a timer for two hours fifteen'),
+            ('one hour twenty minutes', 'Set a timer for one hour twenty minutes. Actually fifteen.'),
+            ('ten minutes', 'Set a timer for ten minutes, the pasta takes fifteen to cook'),
+            ('ten minutes', 'Set a timer for almost ten minutes.'),
+        ]:
+            with self.subTest(speech=speech):
+                value = {'intent': 'timer_set', 'duration': first}
+                self.assertIsNone(parse_timer(value, speech, False)['seconds'])
+
+    def test_the_owner_can_reaffirm_cancellation_later_in_the_same_turn(self):
+        speech = "Don’t cancel the timer. Actually, cancel it."
+        self.assertEqual(parse_timer({'intent': 'timer_cancel'}, speech, False),
+                         {'intent': 'timer_cancel', 'owner_turn': speech})
+
+    def test_retracted_mutations_are_no_ops_even_if_model_proposed_the_action(self):
+        for kind, speech in [
+            ('timer_cancel', "cancel the timer. No, don't"),
+            ('timer_cancel', 'Cancel the timer. Actually, leave it running.'),
+            ('timer_cancel', 'Cancel the timer, wait.'),
+            ('timer_cancel', 'Cancel the timer. I changed my mind.'),
+            ('timer_cancel', 'Cancel the timer. No.'),
+            ('timer_cancel', 'Do not cancel the timer.'),
+            ('timer_cancel', 'Cancel the timer. No, set it for 20 minutes.'),
+            ('timer_set', 'Set a timer for ten minutes, no, never mind.'),
+            ('timer_set', 'Do not set a timer for ten minutes.'),
+        ]:
+            with self.subTest(speech=speech):
+                value = {'intent': kind, 'duration': 'ten minutes'}
+                self.assertEqual(parse_timer(value, speech, False),
+                                 {'intent': 'timer_keep', 'owner_turn': speech})
 
 
 class TimerTransportTests(AioHTTPTestCase):
@@ -151,3 +221,17 @@ class TimerTransportTests(AioHTTPTestCase):
         self.assertEqual(await self.post(claim), 204)
         await task
         self.assertEqual(await self.post({**claim, 'answer': question, 'clarifying': True}), 400)
+
+    @patch('fish_trial.ask_model', new_callable=AsyncMock)
+    async def test_corrected_set_and_retracted_cancel_offer_safe_device_verdicts(self, model):
+        for model_result, speech, expected, seconds in [
+            ({'intent': 'timer_set', 'duration': 'ten minutes'},
+             'Set a timer for ten minutes. No, fifteen', 'timer_set', 900),
+            ({'intent': 'timer_cancel'}, "cancel the timer. No, don't", 'timer_keep', None),
+        ]:
+            model.return_value = json.dumps(model_result)
+            task, verdict = await self.offer(speech)
+            self.assertEqual(verdict['intent'], expected)
+            self.assertEqual(verdict.get('seconds'), seconds)
+            self.assertEqual(await self.post({'id': verdict['id']}), 204)
+            self.assertEqual(await task, '')

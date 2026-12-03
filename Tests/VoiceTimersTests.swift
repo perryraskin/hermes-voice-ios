@@ -87,6 +87,9 @@ import XCTest
         let alarm = try XCTUnwrap(manager.alarms.first { $0.id == id })
         guard case .fixed(let due) = alarm.schedule else { return XCTFail("Expected a fixed alarm") }
         XCTAssertEqual(due.timeIntervalSinceNow, 600, accuracy: 5)
+        let unchanged = try await turn(.keep, "Cancel the timer. No, don't")
+        XCTAssertEqual(unchanged.text, "I left the timer as it was.")
+        XCTAssertEqual(try manager.alarms.first { $0.id == id }?.schedule, alarm.schedule)
         let replacement = try await turn(.set, "Set a one minute timer", seconds: 60)
         XCTAssertTrue(replacement.text.contains("already"))
         XCTAssertEqual(try manager.alarms.first { $0.id == id }?.schedule, alarm.schedule)

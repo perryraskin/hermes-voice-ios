@@ -8,6 +8,7 @@ struct TimerVerdict: Decodable {
         case duration = "timer_duration"
         case query = "timer_query"
         case cancel = "timer_cancel"
+        case keep = "timer_keep"
     }
 
     let id: String
@@ -48,14 +49,16 @@ private struct HermesTimerMetadata: AlarmMetadata {}
         guard !processing else {
             return PhoneActionReply(text: "I’m still handling the previous timer request.")
         }
-        guard manager.authorizationState == .authorized else {
+        guard verdict.intent == .keep || manager.authorizationState == .authorized else {
             return PhoneActionReply(text: "When parked, open Hermes Settings and allow timer alerts.")
         }
         processing = true
         defer { processing = false }
         do {
-            let alarm = try manager.alarms.first { $0.id == id }
+            let alarm = verdict.intent == .keep ? nil : try manager.alarms.first { $0.id == id }
             switch verdict.intent {
+            case .keep:
+                return PhoneActionReply(text: "I left the timer as it was.")
             case .set, .duration:
                 guard alarm == nil else {
                     return PhoneActionReply(text: "There’s already a Hermes timer. Cancel it before setting another.")
