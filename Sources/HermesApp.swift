@@ -51,8 +51,8 @@ enum CredentialStore {
         let router = VoiceNavigation.live(match: { [weak self] query, candidates in
             guard let transport = self?.fishTransport else { throw NavigationFailure.location }
             return try await transport.matchPlaces(query, candidates)
-        }, open: { [weak self] url in
-            let opened = await NavigationMaps.open(url)
+        }, open: { [weak self] directions in
+            let opened = await NavigationMaps.open(directions)
             if !opened { self?.error="Apple Maps could not open driving directions. Please try again." }
             return opened
         }) { [weak self] text in
