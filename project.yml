@@ -39,6 +39,7 @@ targets:
             CFBundleURLSchemes: [hermesvoice]
         NSLocalNetworkUsageDescription: Hermes connects privately to your Mac over Tailscale for voice conversations and call settings.
         NSLocationWhenInUseUsageDescription: Hermes uses your location for nearby directions and local weather.
+        NSRemindersFullAccessUsageDescription: Hermes uses Reminders access to save reminders you ask for in your default list.
         NSMicrophoneUsageDescription: Hermes uses your microphone during conversations you start.
         UIBackgroundModes: [audio, voip]
         UILaunchScreen: {}

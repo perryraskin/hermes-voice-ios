@@ -18,7 +18,7 @@ A minimal native iPhone and CarPlay voice client for a dedicated [Hermes Agent](
 - Lock Screen and Dynamic Island Live Activities with status, timer and session controls.
 - CallKit integration: answer an incoming call and open Hermes to the ongoing session.
 - A private attention queue for agents. Calls require owner opt-in, a fresh driving signal, an urgent decision due within 30 minutes, and push availability. Offers are deduplicated and rate limited.
-- Apple Maps driving directions, and spoken Apple Weather in manual Fish conversations.
+- Apple Maps driving directions, spoken Apple Weather and new Apple Reminders in manual Fish conversations.
 - A Shortcuts action, **Set Hermes Driving Status**, for CarPlay connect/disconnect automations.
 
 ## Requirements
@@ -78,6 +78,7 @@ On a fresh install, pair with the private host, select **Fish Audio** in Hermes 
 
 - **Directions.** Ask “Take me to the nearest library” or give a place name. Allow location while using Hermes so it can search nearby and pick the closest matching branch. Hermes can ask which place you meant when distinct matches are plausible. It passes the selected place with its name to Apple Maps when available. In CarPlay it tries the native Maps handoff first, with the CarPlay driving link as a fallback.
 - **Weather.** Ask “Will it rain here today?”, “What’s the forecast in Boston this weekend?” or “Do I need a jacket tonight?” Hermes speaks conditions in Fahrenheit. For local questions, choose **Allow location for local weather** in Hermes Settings. Named places work without location access. A signed build needs the WeatherKit entitlement and WeatherKit enabled in **App Services** for its Apple App ID. The live simulator check returned HTTP 401 despite signed entitlement checks. Live Apple Weather sign-in on a physical iPhone remains unverified.
+- **Reminders.** While parked, open Hermes Settings, tap **Allow Reminders access**, and approve Full Access. If you previously declined, go to **iPhone Settings → Privacy & Security → Reminders → Hermes** and grant Full Access. Ask “Remind me to call the dentist tomorrow at 9 AM” or “Remind me to call Mom.” Hermes saves to your default Apple Reminders list and reads back the title and due date or time. The date uses your phone’s time zone. A day without a clock time is all-day, “tonight” alone means 7 PM, and an ambiguous clock time prompts one AM/PM question. With no date or time the reminder is undated. Creating one reminder is supported.
 
 ## Incoming calls while driving
 

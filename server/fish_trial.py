@@ -8,6 +8,7 @@ from pathlib import Path
 import voice_tasks
 from urllib.parse import urlsplit
 from aiohttp import web,ClientError,ClientSession,ClientTimeout
+from voice_reminders import REMINDER_INTENT_PROMPT, REMINDER_KINDS, REMINDER_UNDELIVERED, parse_reminder
 from voice_weather import WEATHER_INTENT_PROMPT, WEATHER_UNDELIVERED, parse_weather_intent
 
 # Display names and accents for the voices highlighted in the picker.
@@ -160,6 +161,7 @@ class FishTrial:
 CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, response TEXT, PRIMARY KEY(session,digest));''')
         columns={r[1] for r in self.db.execute('PRAGMA table_info(fish_sessions)')}
         if 'navigation_version' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN navigation_version INTEGER DEFAULT 0')
+        if 'reminder_version' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN reminder_version INTEGER DEFAULT 0')
         if 'weather_version' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN weather_version INTEGER DEFAULT 0')
         if 'call_id' not in columns:self.db.execute('ALTER TABLE fish_sessions ADD COLUMN call_id TEXT')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_heard(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
@@ -268,8 +270,10 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             request.app['returns'].db.execute('UPDATE voice_bindings SET expires=? WHERE session_id=?',(expires,native));request.app['returns'].db.commit()
         navigation_version = int(data.get('navigation_version') == '1' and not call)
         weather_version = int(navigation_version == 1 and data.get('weather_version') == '1')
+        reminder_version = int(navigation_version == 1 and data.get('reminder_version') == '1')
         if navigation_version:
-            self.db.execute('UPDATE fish_sessions SET navigation_version=1,weather_version=? WHERE id=?',(weather_version,sid));self.db.commit()
+            self.db.execute('UPDATE fish_sessions SET navigation_version=1,weather_version=?,reminder_version=? WHERE id=?',
+                            (weather_version,reminder_version,sid));self.db.commit()
         payload={'agent_id':self.config['FISH_AGENT_ID'],'end_user_id':'hermes-owner','timezone':'America/New_York','record_audio':False,'tool_events':False,'llm_extra_body':{'bridge_session':sid}}
         overrides = {}
         if voice_id is not None:
@@ -289,6 +293,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             self.db.execute('UPDATE fish_sessions SET fish_id=? WHERE id=?',(result['session_id'],sid));self.db.commit()
             result['navigation_version'] = navigation_version
             result['weather_version'] = weather_version
+            result['reminder_version'] = reminder_version
             result['navigation_candidates'] = NAVIGATION_CANDIDATES
             return web.json_response(result,headers={'Cache-Control':'no-store'})
         except Exception:
@@ -329,15 +334,22 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         # on the host; the client receives only unguessable retrieval markers.
         row=self.db.execute('SELECT id,expires,ended FROM fish_sessions WHERE fish_id=?',(request.match_info['session'],)).fetchone()
         if not row or row[1]<time.time() or row[2]:raise web.HTTPGone()
+        self.db.execute(
+            "UPDATE fish_runs SET status='failed',response=? WHERE session=? AND status='pending' AND started<? "
+            "AND EXISTS (SELECT 1 FROM fish_navigation n WHERE n.session=fish_runs.session "
+            "AND n.digest=fish_runs.digest AND json_extract(n.intent,'$.intent') IN (?,?,?))",
+            ("I couldn't confirm the save. Please check Apple Reminders before asking again.",
+             row[0], time.time()-8, *REMINDER_KINDS))
         self.db.execute("UPDATE fish_runs SET status='failed',response='That request was interrupted. Please check its outcome before repeating an action.' WHERE session=? AND status='pending' AND started<?",(row[0],time.time()-120));self.db.commit()
         rows=self.db.execute("SELECT d.nonce,r.status,d.digest FROM fish_deferred d JOIN fish_runs r ON r.session=d.session AND r.digest=d.digest WHERE d.session=? AND d.claimed=0",(row[0],)).fetchall()
         current = self.offered_phone_verdict(row[0])
-        navigation = [current] if current and current['intent'] != 'weather' else []
+        navigation = [current] if current and current['intent'] not in ('weather', *REMINDER_KINDS) else []
+        reminders = [current] if current and current['intent'] in REMINDER_KINDS else []
         weather = [current] if current and current['intent'] == 'weather' else []
         ready = ['[Hermes result '+nonce+']' for nonce, status, digest in rows
                  if status in ('done','failed') and self.can_speak_result(row[0], digest)]
         return web.json_response({'pending':any(r[1]=='pending' for r in rows),'ready':ready,
-                                  'navigation':navigation,'weather':weather},headers={'Cache-Control':'no-store'})
+                                  'navigation':navigation,'weather':weather,'reminders':reminders},headers={'Cache-Control':'no-store'})
 
     # A verdict is offered only while it is the owner's latest turn and its
     # stored deadline has not passed. Both hold in either process, with or
@@ -351,10 +363,12 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                           "WHERE later.session=fish_navigation.session AND later.rowid>fish_navigation.rowid)" % NAVIGATION_RECOVERY_SECONDS)
 
     def offered_phone_verdict(self, sid):
-        row=self.db.execute("SELECT digest,intent FROM fish_navigation WHERE session=:sid AND "+self.CURRENT_NAVIGATION,{'sid':sid,'now':time.time()}).fetchone()
+        row=self.db.execute("SELECT digest,intent,state FROM fish_navigation WHERE session=:sid AND "+self.CURRENT_NAVIGATION,{'sid':sid,'now':time.time()}).fetchone()
         if not row:
             return None
         verdict = {'id':row[0],**json.loads(row[1])}
+        if verdict['intent'] in REMINDER_KINDS and row[2] != 'waiting':
+            return None
         if verdict['intent'] == 'weather' and self.db.execute(
             'SELECT 1 FROM fish_runs WHERE session=? AND digest=?', (sid,row[0])
         ).fetchone():
@@ -363,12 +377,12 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
 
     def offered_navigation(self, sid):
         verdict = self.offered_phone_verdict(sid)
-        return [verdict] if verdict and verdict['intent'] != 'weather' else []
+        return [verdict] if verdict and verdict['intent'] not in ('weather', *REMINDER_KINDS) else []
 
     def can_speak_result(self, sid, digest):
         row = self.db.execute('SELECT intent FROM fish_navigation WHERE session=? AND digest=?',
                               (sid, digest)).fetchone()
-        if not row or (json.loads(row[0]) if row[0] else {}).get('intent') != 'weather':
+        if not row or (json.loads(row[0]) if row[0] else {}).get('intent') not in ('weather', *REMINDER_KINDS):
             return True
         return bool(self.db.execute(
             "SELECT 1 FROM fish_navigation WHERE session=:sid AND digest=:digest AND "+self.CURRENT_NAVIGATION,
@@ -378,14 +392,21 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
     def acknowledge_navigation(self, sid, digest):
         """The phone accepted this verdict. Repeating the call is harmless."""
         key={'sid':sid,'digest':digest,'now':time.time()}
-        current=self.db.execute("SELECT state FROM fish_navigation WHERE session=:sid AND digest=:digest AND json_extract(intent,'$.intent')<>'weather' AND "+self.CURRENT_NAVIGATION,key).fetchone()
+        current=self.db.execute("SELECT state FROM fish_navigation WHERE session=:sid AND digest=:digest AND json_extract(intent,'$.intent') IN ('directions','choice','cancel') AND "+self.CURRENT_NAVIGATION,key).fetchone()
         taken=current and self.db.execute("UPDATE fish_navigation SET state='delivered' WHERE session=:sid AND digest=:digest AND state='waiting'",key).rowcount
         if taken:self.db.execute('DELETE FROM fish_navigation_options WHERE session=?',(sid,))
         self.db.commit()
         return bool(taken or (current and current[0]=='delivered'))
 
     async def weather_reply(self, request):
-        row = self.db.execute('SELECT id,expires,ended,weather_version FROM fish_sessions WHERE fish_id=?',
+        return await self.phone_reply(request, reminder=False)
+
+    async def reminder_reply(self, request):
+        return await self.phone_reply(request, reminder=True)
+
+    async def phone_reply(self, request, *, reminder):
+        capability = 'reminder_version' if reminder else 'weather_version'
+        row = self.db.execute(f'SELECT id,expires,ended,{capability} FROM fish_sessions WHERE fish_id=?',
                               (request.match_info['session'],)).fetchone()
         if not row or row[1] <= time.time() or row[2] or row[3] != 1:
             raise web.HTTPGone()
@@ -398,30 +419,50 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             raise web.HTTPBadRequest()
         answer = data.get('answer')
         key = {'sid':row[0], 'digest':digest, 'now':time.time(), 'answer':answer}
+        kinds = "('reminder','reminder_time','reminder_unsupported')" if reminder else "('weather')"
         current = (" FROM fish_navigation WHERE session=:sid AND digest=:digest "
-                   "AND json_extract(intent,'$.intent')='weather' AND "+self.CURRENT_NAVIGATION)
+                   f"AND json_extract(intent,'$.intent') IN {kinds} AND "+self.CURRENT_NAVIGATION)
         # Start lookup only after the phone acknowledges this same current turn.
         if 'answer' not in data:
-            taken = self.db.execute("UPDATE fish_navigation SET state='delivered' WHERE rowid=("
-                                    "SELECT rowid"+current+")", key).rowcount
-            self.db.commit()
+            # A reminder claims the write exactly once across both processes.
+            # If the ACK is lost, the phone has no authority to retry the save.
+            waiting = " AND state='waiting'" if reminder else ""
+            with self.db:
+                taken = self.db.execute("UPDATE fish_navigation SET state='delivered' WHERE rowid=("
+                                        "SELECT rowid"+current+waiting+")", key).rowcount
+                if taken and reminder:
+                    self.db.execute("INSERT INTO fish_runs(session,digest,status,response,started) "
+                                    "VALUES(:sid,:digest,'pending','',:now)", key)
+                    self.db.execute('INSERT INTO fish_deferred(session,digest,nonce) VALUES(?,?,?)',
+                                    (row[0], digest, secrets.token_urlsafe(24)))
             if not taken:
                 raise web.HTTPConflict()
             return web.Response(status=204)
         if not isinstance(answer, str) or not 0 < len(answer.strip()) <= 500:
             raise web.HTTPBadRequest()
-        # Recheck freshness when writing. A later turn or end invalidates speech
-        # even if the phone finished its Apple Weather request in the meantime.
+        clarifying = data.get('clarifying', False)
+        if type(clarifying) is not bool or (clarifying and not reminder):
+            raise web.HTTPBadRequest()
+        # Recheck freshness before handing text to Fish for speech.
         with self.db:
-            taken = self.db.execute(
-                "INSERT OR IGNORE INTO fish_runs(session,digest,status,response,started) "
-                "SELECT :sid,:digest,'done',:answer,:now"+current+" AND state='delivered' "
-                "AND EXISTS (SELECT 1 FROM fish_sessions WHERE id=:sid AND ended=0 AND expires>:now)", key
-            ).rowcount
-            if taken:
-                self.db.execute('INSERT INTO fish_deferred(session,digest,nonce) VALUES(?,?,?)',
-                                (row[0], digest, secrets.token_urlsafe(24)))
-            elif not self.db.execute("SELECT 1"+current+" AND state='delivered'", key).fetchone():
+            active_turn = current + (" AND state='delivered' AND EXISTS (SELECT 1 FROM fish_sessions "
+                                     "WHERE id=:sid AND ended=0 AND expires>:now)")
+            if reminder:
+                taken = self.db.execute(
+                    "UPDATE fish_runs SET status='done',response=:answer WHERE session=:sid AND digest=:digest "
+                    "AND status='pending' AND EXISTS (SELECT 1"+active_turn+")", key).rowcount
+                if taken and clarifying:
+                    self.db.execute("UPDATE fish_navigation SET intent=json_set(intent,'$.clarifying',1) "
+                                    "WHERE session=:sid AND digest=:digest "
+                                    "AND json_extract(intent,'$.intent')='reminder'", key)
+            else:
+                taken = self.db.execute(
+                    "INSERT OR IGNORE INTO fish_runs(session,digest,status,response,started) "
+                    "SELECT :sid,:digest,'done',:answer,:now"+active_turn, key).rowcount
+                if taken:
+                    self.db.execute('INSERT INTO fish_deferred(session,digest,nonce) VALUES(?,?,?)',
+                                    (row[0], digest, secrets.token_urlsafe(24)))
+            if not taken and not self.db.execute("SELECT 1"+active_turn, key).fetchone():
                 raise web.HTTPConflict()
         return web.Response(status=204)
 
@@ -438,7 +479,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         row=self.db.execute('SELECT options FROM fish_navigation_options WHERE session=? AND expires>?',(sid,time.time())).fetchone()
         return json.loads(row[0]) if row else []
 
-    async def classify_navigation(self, sid, digest, history, arrived, weather_enabled=False):
+    async def classify_navigation(self, sid, digest, history, arrived, weather_enabled=False, reminder_enabled=False):
         """The model reads the owner's meaning. Failure means an ordinary turn."""
         options=self.navigation_options(sid)
         # Earlier turns are context and may be shortened. The latest owner
@@ -447,13 +488,26 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         prompt = NAVIGATION_INTENT
         if weather_enabled:
             prompt += '\n'+WEATHER_INTENT_PROMPT
-        question=prompt+'\n\n'+json.dumps({'conversation':earlier,'pending_options':options,'latest_owner_turn':history[-1]['content']},ensure_ascii=False)
+        context = {'conversation':earlier,'pending_options':options,'latest_owner_turn':history[-1]['content']}
+        pending = False
+        if reminder_enabled:
+            prompt += '\n'+REMINDER_INTENT_PROMPT
+            previous = self.db.execute(
+                "SELECT json_extract(n.intent,'$.clarifying'),n.created,d.claimed FROM fish_navigation n "
+                "LEFT JOIN fish_deferred d ON d.session=n.session AND d.digest=n.digest "
+                "WHERE n.session=? AND n.rowid<(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?) "
+                "ORDER BY n.rowid DESC LIMIT 1", (sid, sid, digest)).fetchone()
+            pending = bool(previous and previous[0] and previous[2] and arrived-previous[1] < 45)
+            context['pending_reminder_time'] = pending
+        question=prompt+'\n\n'+json.dumps(context,ensure_ascii=False)
         try:
             async with ClientSession() as http:
                 content=await ask_model(http,self.config,question,float(self.config.get('FISH_NAVIGATION_SECONDS',3)))
-                weather = parse_weather_intent(model_json(content) or {}) if weather_enabled else None
-                intent = ({**weather, 'owner_turn':history[-1]['content']} if weather else
-                          navigation_intent(content,len(options)))
+                value = model_json(content) or {}
+                weather = parse_weather_intent(value) if weather_enabled else None
+                reminder = parse_reminder(value, history[-1]['content'], pending) if reminder_enabled else None
+                intent = reminder or ({**weather, 'owner_turn':history[-1]['content']} if weather else
+                                      navigation_intent(content,len(options)))
         except (ClientError,asyncio.TimeoutError,ValueError,KeyError,IndexError,TypeError,AttributeError):
             intent={'intent':'none'}
         # Turns are ordered by when they arrived, not by when the model
@@ -464,7 +518,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                         (json.dumps(intent),state,time.time()+float(self.config.get('FISH_NAVIGATION_DELIVERY_SECONDS',6)),sid,digest));self.db.commit()
         return intent
 
-    async def navigation_turn(self, sid, digest, history, weather_enabled=False):
+    async def navigation_turn(self, sid, digest, history, weather_enabled=False, reminder_enabled=False):
         saved=self.db.execute('SELECT intent,created FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()
         if saved and saved[0]:return json.loads(saved[0])
         key=(sid,digest)
@@ -475,7 +529,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
             arrived=saved[1] if saved else time.time()
             self.db.execute("INSERT OR IGNORE INTO fish_navigation(session,digest,created,state) VALUES(?,?,?,'pending')",(sid,digest,arrived))
             self.db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=? AND state='waiting' AND rowid<(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?)",(sid,sid,digest));self.db.commit()
-            self.intents[key]=asyncio.create_task(self.classify_navigation(sid,digest,history,arrived,weather_enabled))
+            self.intents[key]=asyncio.create_task(self.classify_navigation(sid,digest,history,arrived,weather_enabled,reminder_enabled))
         return await asyncio.shield(self.intents[key])
 
     async def navigation_delivery(self, sid, digest, undelivered=NAVIGATION_UNDELIVERED):
@@ -571,14 +625,15 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         # Retrieval markers are transport controls, not conversation history.
         history=[m for m in history if not (m['role']=='user' and isinstance(m['content'],str) and m['content'].startswith('[Hermes result '))]
         digest=hashlib.sha256(json.dumps(history,sort_keys=True).encode()).hexdigest();key=(sid,digest)
-        navigation, call, weather = self.db.execute(
-            'SELECT navigation_version,call_id,weather_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
+        navigation, call, weather, reminder = self.db.execute(
+            'SELECT navigation_version,call_id,weather_version,reminder_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
         if navigation == 1 and not call:
             # Fish speculative callbacks are disabled. Weather additionally
             # requires the phone to match an owner-final transcript before ACK.
-            intent = await self.navigation_turn(sid,digest,history,weather_enabled=weather == 1)
+            intent = await self.navigation_turn(sid,digest,history,weather_enabled=weather == 1,reminder_enabled=reminder == 1)
             if intent['intent'] != 'none':
-                failure = WEATHER_UNDELIVERED if intent['intent'] == 'weather' else NAVIGATION_UNDELIVERED
+                failure = {'weather': WEATHER_UNDELIVERED, **dict.fromkeys(REMINDER_KINDS, REMINDER_UNDELIVERED)}.get(
+                    intent['intent'], NAVIGATION_UNDELIVERED)
                 return await self.speak(request,await self.navigation_delivery(sid,digest,failure))
         cached=self.db.execute('SELECT status,response FROM fish_runs WHERE session=? AND digest=?',key).fetchone()
         if key not in self.runs:
@@ -727,6 +782,7 @@ def install(app,config):
     app.router.add_post('/v1/fish/sessions/{session}/navigation/match',trial.resolve_navigation)
     app.router.add_post('/v1/fish/sessions/{session}/navigation/ack',trial.navigation_ack)
     app.router.add_post('/v1/fish/sessions/{session}/weather',trial.weather_reply)
+    app.router.add_post('/v1/fish/sessions/{session}/reminders',trial.reminder_reply)
     return trial
 
 if __name__=='__main__':

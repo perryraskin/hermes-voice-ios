@@ -39,6 +39,8 @@
 	<string>Hermes uses your location for nearby directions and local weather.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Hermes uses your microphone during conversations you start.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Hermes uses Reminders access to save reminders you ask for in your default list.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

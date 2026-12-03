@@ -1,3 +1,4 @@
+import EventKit
 import AVFoundation
 import CoreLocation
 import SwiftUI
@@ -163,6 +164,7 @@ struct SettingsView: View {
                 LabeledContent("Fish Audio voice", value: fishVoiceName.isEmpty ? "Agent default" : fishVoiceName)
             }.disabled(session.active)
             WeatherLocationPermission()
+            ReminderPermission()
             WeatherAttributionLink()
         }; Text("Voice settings apply to new manual conversations and incoming Hermes calls.").font(.footnote).foregroundStyle(.secondary) }
         Section("Privacy") { Text("Tailscale connects to your private host. ElevenLabs conversations relay speech through the host; Fish Audio streams speech directly to Fish using short-lived WebRTC credentials. Hermes supplies replies through a dedicated authenticated callback. Fish audio recording is disabled. This app keeps the current transcript in memory.").font(.footnote) }
@@ -456,5 +458,40 @@ private struct WeatherLocationPermission: View {
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         status = manager.authorizationStatus
+    }
+}
+
+/// Permission setup is an explicit action in the iPhone app, outside voice turns.
+private struct ReminderPermission: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @State private var status = EKEventStore.authorizationStatus(for: .reminder)
+    @State private var store = EKEventStore()
+
+    var body: some View {
+        Group {
+            switch status {
+            case .notDetermined:
+                Button("Allow Reminders access") {
+                    Task {
+                        _ = try? await store.requestFullAccessToReminders()
+                        refresh()
+                    }
+                }
+            case .fullAccess:
+                LabeledContent("Reminders access", value: "Allowed")
+            default:
+                Button("Open iPhone Settings for Reminders") {
+                    openURL(URL(string: UIApplication.openSettingsURLString)!)
+                }
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { refresh() }
+        }
+    }
+
+    private func refresh() {
+        status = EKEventStore.authorizationStatus(for: .reminder)
     }
 }

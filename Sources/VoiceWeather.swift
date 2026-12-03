@@ -83,16 +83,20 @@ struct WeatherFinalTurn {
     }
 
     func matches(_ ownerTurn: String, now: Date = .now) -> Bool {
+        matchingFinalID(ownerTurn, now: now) != nil
+    }
+
+    func matchingFinalID(_ ownerTurn: String, now: Date = .now) -> String? {
         let target = Self.normalize(ownerTurn)
-        guard !target.isEmpty else { return false }
+        guard !target.isEmpty else { return nil }
         var suffix = ""
         for segment in segments.reversed() {
-            guard let text = segment.text, now.timeIntervalSince(segment.date) <= 12 else { return false }
+            guard let text = segment.text, now.timeIntervalSince(segment.date) <= 12 else { return nil }
             suffix = suffix.isEmpty ? text : text + " " + suffix
-            if suffix == target { return true }
-            if !target.hasSuffix(" " + suffix) { return false }
+            if suffix == target { return segments.last?.id }
+            if !target.hasSuffix(" " + suffix) { return nil }
         }
-        return false
+        return nil
     }
 
     private static func normalize(_ text: String) -> String {
