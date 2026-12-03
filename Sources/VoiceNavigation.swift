@@ -28,20 +28,29 @@ struct NavigationDirections {
     let origin: CLLocationCoordinate2D
     let destination: MKMapItem
 
-    var iPhoneURL: URL? {
-        guard let placeID = destination.identifier?.rawValue else { return nil }
-        return Self.iPhoneURL(from: origin, to: destination.location.coordinate, placeID: placeID)
+    private var destinationCoordinate: String {
+        let coordinate = destination.location.coordinate
+        return "\(coordinate.latitude),\(coordinate.longitude)"
     }
 
-    static func iPhoneURL(from origin: CLLocationCoordinate2D, to destination: CLLocationCoordinate2D,
-                          placeID: String) -> URL {
+    var iPhoneURL: URL? {
+        guard let placeID = destination.identifier?.rawValue else { return nil }
         var url = URLComponents(string: "https://maps.apple.com/directions")!
         url.queryItems = [
             URLQueryItem(name: "source", value: "\(origin.latitude),\(origin.longitude)"),
-            URLQueryItem(name: "destination", value: "\(destination.latitude),\(destination.longitude)"),
+            URLQueryItem(name: "destination", value: destinationCoordinate),
             URLQueryItem(name: "destination-place-id", value: placeID),
             URLQueryItem(name: "mode", value: "driving"),
             URLQueryItem(name: "start", value: "3"),
+        ]
+        return url.url!
+    }
+
+    var carPlayFallbackURL: URL {
+        var url = URLComponents(string: "maps://")!
+        url.queryItems = [
+            URLQueryItem(name: "daddr", value: destinationCoordinate),
+            URLQueryItem(name: "dirflg", value: "d"),
         ]
         return url.url!
     }
@@ -299,19 +308,26 @@ enum NavigationFailure: Error { case permission, location }
             await withCheckedContinuation { continuation in
                 item.openInMaps(launchOptions: options, from: scene) { continuation.resume(returning: $0) }
             }
-        }, iPhoneOpen: { url in
-            await UIApplication.shared.open(url, options: [.universalLinksOnly: true])
+        }, openURL: { url, scene in
+            if let scene {
+                return await withCheckedContinuation { continuation in
+                    scene.open(url, options: nil) { continuation.resume(returning: $0) }
+                }
+            }
+            return await UIApplication.shared.open(url, options: [.universalLinksOnly: true])
         })
     }
 
     static func open(_ directions: NavigationDirections, carPlayScene: UIScene?, nativeOpen: NativeOpen,
-                     iPhoneOpen: (URL) async -> Bool) async -> Bool {
+                     openURL: (URL, UIScene?) async -> Bool) async -> Bool {
         let options = [MKLaunchOptionsDirectionsModeKey: MKLaunchOptionsDirectionsModeDriving]
         // The original search result carries the branch's name, coordinate, and any Apple place identity.
-        if let carPlayScene, await nativeOpen(directions.destination, options, carPlayScene) {
-            return true
+        if let carPlayScene {
+            if await nativeOpen(directions.destination, options, carPlayScene) { return true }
+            // Preserve the scene handoff for head units that reject the named MapKit request.
+            if await openURL(directions.carPlayFallbackURL, carPlayScene) { return true }
         }
-        if let url = directions.iPhoneURL, await iPhoneOpen(url) {
+        if let url = directions.iPhoneURL, await openURL(url, nil) {
             return true
         }
         // A coordinate-only link has no place identity. Use the map item on the phone in that case.

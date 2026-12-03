@@ -24,8 +24,8 @@ final class NavigationTests: XCTestCase {
                 XCTAssertEqual(item.location.coordinate.longitude, -74.2)
                 dispatched.fulfill()
                 return true
-            }, iPhoneOpen: { _ in
-                XCTFail("CarPlay directions opened on the phone")
+            }, openURL: { _, _ in
+                XCTFail("A successful named handoff should finish routing")
                 return false
             })
         }, say: { _ in XCTFail("The directions request failed") })
@@ -34,31 +34,57 @@ final class NavigationTests: XCTestCase {
         await fulfillment(of: [dispatched], timeout: 2)
     }
 
-    @MainActor func testCarPlayOpenFailureTriesTheNamedBranchOnIPhoneWithoutAPlaceID() async throws {
+    @MainActor func testBothCarPlayAttemptsFailThenIPhoneReceivesTheNamedBranchWithoutAPlaceID() async throws {
         let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
         let selected = Self.place("FedEx Office Print & Ship Center", 40.81)
         let route = NavigationDirections(origin: origin, destination: selected)
         let carPlayScene = try XCTUnwrap(UIApplication.shared.connectedScenes.first)
 
         for iPhoneOpened in [true, false] {
-            var attempts: [UIScene?] = []
+            var attempts: [String] = []
             let opened = await NavigationMaps.open(route, carPlayScene: carPlayScene, nativeOpen: { item, options, scene in
-                attempts.append(scene)
+                attempts.append(scene == nil ? "iPhone map item" : "CarPlay map item")
+                if let scene { XCTAssertTrue(scene === carPlayScene) }
                 XCTAssertTrue(item === selected)
                 XCTAssertEqual(item.name, "FedEx Office Print & Ship Center")
                 XCTAssertEqual(item.location.coordinate.latitude, 40.81)
                 XCTAssertEqual(item.location.coordinate.longitude, -74.2)
                 XCTAssertEqual(options[MKLaunchOptionsDirectionsModeKey] as? String, MKLaunchOptionsDirectionsModeDriving)
                 return scene == nil && iPhoneOpened
-            }, iPhoneOpen: { _ in
-                XCTFail("A coordinate-only link would drop the place name")
+            }, openURL: { url, scene in
+                attempts.append("CarPlay link")
+                XCTAssertTrue(scene === carPlayScene)
+                XCTAssertEqual(url.scheme, "maps")
+                XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems, [
+                    URLQueryItem(name: "daddr", value: "40.81,-74.2"),
+                    URLQueryItem(name: "dirflg", value: "d"),
+                ])
                 return false
             })
             XCTAssertEqual(opened, iPhoneOpened)
-            XCTAssertEqual(attempts.count, 2)
-            XCTAssertTrue(attempts.first.flatMap { $0 } === carPlayScene)
-            XCTAssertNil(attempts.last.flatMap { $0 })
+            XCTAssertEqual(attempts, ["CarPlay map item", "CarPlay link", "iPhone map item"])
         }
+    }
+
+    @MainActor func testCarPlayBackupStaysOnCarPlayIfTheNamedHandoffIsRejected() async throws {
+        let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
+        let route = NavigationDirections(origin: origin, destination: Self.place("Library", 40.81))
+        let carPlayScene = try XCTUnwrap(UIApplication.shared.connectedScenes.first)
+        var attempts: [String] = []
+
+        let opened = await NavigationMaps.open(route, carPlayScene: carPlayScene, nativeOpen: { _, _, scene in
+            XCTAssertTrue(scene === carPlayScene)
+            attempts.append("CarPlay map item")
+            return false
+        }, openURL: { url, scene in
+            XCTAssertTrue(scene === carPlayScene)
+            XCTAssertEqual(url.scheme, "maps")
+            attempts.append("CarPlay link")
+            return true
+        })
+
+        XCTAssertTrue(opened)
+        XCTAssertEqual(attempts, ["CarPlay map item", "CarPlay link"])
     }
 
     /// Perry's case: several Kessler locations plus an unrelated place. The host
@@ -85,7 +111,7 @@ final class NavigationTests: XCTestCase {
                 opened.append(item)
                 dispatched.fulfill()
                 return true
-            }, iPhoneOpen: { _ in
+            }, openURL: { _, _ in
                 XCTFail("A map item without a place ID should use the native iPhone handoff")
                 return false
             })
@@ -164,19 +190,40 @@ final class NavigationTests: XCTestCase {
         let old = Data(#"{"session_id":"s","transport":"livekit","livekit_url":"wss://x","token":"t","navigation_version":1}"#.utf8)
         XCTAssertNil(try JSONDecoder().decode(FishSessionToken.self, from: old).navigation_candidates)
     }
-    @MainActor func testIPhoneLinkCarriesThePlaceIDAndExactCoordinate() throws {
+    @MainActor func testIPhoneLinkCarriesTheSelectedPlacesIDAndExactCoordinate() async throws {
         let origin = CLLocationCoordinate2D(latitude: 40.8, longitude: -74.2)
-        let place = CLLocationCoordinate2D(latitude: 40.81, longitude: -74.2)
-        let named = NavigationDirections.iPhoneURL(from: origin, to: place, placeID: "I521E602783BA9605")
-        let items = URLComponents(url: named, resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(items?.first { $0.name == "destination-place-id" }?.value, "I521E602783BA9605")
-        XCTAssertEqual(items?.first { $0.name == "destination" }?.value, "40.81,-74.2")
-        XCTAssertEqual(items?.first { $0.name == "start" }?.value, "3")
-        XCTAssertEqual(named.host, "maps.apple.com")
-        XCTAssertEqual(named.path, "/directions")
-        XCTAssertEqual(items?.first { $0.name == "source" }?.value, "40.8,-74.2")
-        XCTAssertEqual(items?.first { $0.name == "mode" }?.value, "driving")
+        let place = IdentifiedNavigationPlace(location: CLLocation(latitude: 40.81, longitude: -74.2), address: nil)
+        place.name = "Named branch"
+        let route = NavigationDirections(origin: origin, destination: place)
+        let placeID = try XCTUnwrap(place.identifier)
+        var attempts: [String] = []
+
+        for linkOpened in [true, false] {
+            attempts.removeAll()
+            let opened = await NavigationMaps.open(route, carPlayScene: nil, nativeOpen: { item, _, scene in
+                XCTAssertNil(scene)
+                XCTAssertTrue(item === place)
+                XCTAssertEqual(item.name, "Named branch")
+                attempts.append("iPhone map item")
+                return true
+            }, openURL: { url, scene in
+                XCTAssertNil(scene)
+                XCTAssertEqual(url.host, "maps.apple.com")
+                XCTAssertEqual(url.path, "/directions")
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(items?.first { $0.name == "destination-place-id" }?.value, placeID.rawValue)
+                XCTAssertEqual(items?.first { $0.name == "destination" }?.value, "40.81,-74.2")
+                XCTAssertEqual(items?.first { $0.name == "start" }?.value, "3")
+                XCTAssertEqual(items?.first { $0.name == "source" }?.value, "40.8,-74.2")
+                XCTAssertEqual(items?.first { $0.name == "mode" }?.value, "driving")
+                attempts.append("iPhone link")
+                return linkOpened
+            })
+            XCTAssertTrue(opened)
+            XCTAssertEqual(attempts, linkOpened ? ["iPhone link"] : ["iPhone link", "iPhone map item"])
+        }
     }
+
     @MainActor func testHostVerdictsDecodeWithoutAnyPhraseMatching() throws {
         let data = Data(#"{"pending":false,"ready":[],"navigation":[{"id":"a","intent":"directions","destination":" Kessler Rehab "},{"id":"b","intent":"choice","option":2},{"id":"c","intent":"cancel"},{"id":"d","intent":"choice","option":0},{"id":"e","intent":"directions","destination":" "},{"id":"f","intent":"other"}]}"#.utf8)
         let verdicts = try XCTUnwrap(JSONDecoder().decode(FishVoiceTransport.DeferredResults.self, from: data).navigation)
@@ -441,4 +488,8 @@ final class NavigationTests: XCTestCase {
         XCTAssertFalse(opened)
         XCTAssertTrue(prompt.contains("location"))
     }
+}
+
+private final class IdentifiedNavigationPlace: MKMapItem {
+    override var identifier: MKMapItem.Identifier? { MKMapItem.Identifier(rawValue: "I521E602783BA9605") }
 }
