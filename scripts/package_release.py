@@ -13,6 +13,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 APP_ID = "com.perryraskin.hermes.voice"
 WATCH_ID = f"{APP_ID}.watchkitapp"
 COMPLICATION_ID = f"{WATCH_ID}.talkface75c3"
+WEATHERKIT_ENTITLEMENT = "com.apple.developer.weatherkit"
 CARPLAY_ENTITLEMENT = "com.apple.developer.carplay-voice-based-conversation"
 CARPLAY_ROLE = "CPTemplateApplicationSceneSessionRoleApplication"
 
@@ -37,12 +38,16 @@ def verify_ipa(ipa):
         ))
         if entitlements.get(CARPLAY_ENTITLEMENT) is not True:
             raise ValueError("The signed iPhone app is missing the CarPlay entitlement")
+        if entitlements.get(WEATHERKIT_ENTITLEMENT) is not True:
+            raise ValueError("The signed iPhone app is missing the WeatherKit entitlement")
 
         profile = plistlib.loads(subprocess.check_output(
             ["security", "cms", "-D", "-i", app / "embedded.mobileprovision"],
         ))
         if profile.get("Entitlements", {}).get(CARPLAY_ENTITLEMENT) is not True:
             raise ValueError("The iPhone provisioning profile does not allow CarPlay")
+        if profile.get("Entitlements", {}).get(WEATHERKIT_ENTITLEMENT) is not True:
+            raise ValueError("The iPhone provisioning profile does not allow WeatherKit")
 
         manifest = info.get("UIApplicationSceneManifest", {})
         scenes = manifest.get("UISceneConfigurations", {}).get(CARPLAY_ROLE, [])
@@ -61,7 +66,7 @@ def verify_ipa(ipa):
             watch / "PlugIns" / "HermesWatchComplication.appex", COMPLICATION_ID,
         )
         subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
-        print(f"Verified Hermes Voice build {info['CFBundleVersion']} with CarPlay and Apple Watch")
+        print(f"Verified Hermes Voice build {info['CFBundleVersion']} with CarPlay, WeatherKit and Apple Watch")
 
 
 def build_release(output):

@@ -9,6 +9,7 @@ struct FishSessionToken:Decodable {
     let token:String
     let navigation_version:Int?
     let navigation_candidates:Int?
+    let weather_version:Int?
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
@@ -25,6 +26,12 @@ struct FishSessionToken:Decodable {
     private var lastUserSpeech=Date.distantPast
     private var promptPollUntil=Date.distantPast
     private var handledNavigation=Set<String>()
+    private lazy var weather = VoiceWeather.live()
+    private var weatherFinal = WeatherFinalTurn()
+    private var weatherTask: Task<Void, Never>?
+    private var weatherTimeout: Task<Void, Never>?
+    private var weatherInFlight: String?
+    private var handledWeather = Set<String>()
     private var muteChanging=false
     private var connectionReady=false
     private var microphoneStarting=false
@@ -39,7 +46,10 @@ struct FishSessionToken:Decodable {
         var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions"));request.httpMethod="POST";request.timeoutInterval=25;request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")
         var body: [String: String] = [:]
         body["call_id"] = session?.attentionCallID
-        if session?.attentionCallID == nil { body["navigation_version"] = "1" }
+        if session?.attentionCallID == nil {
+            body["navigation_version"] = "1"
+            body["weather_version"] = "1"
+        }
         if let voice = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voice.isEmpty {
             body["voice_id"] = voice
         }
@@ -117,6 +127,7 @@ struct FishSessionToken:Decodable {
     func endForNavigation() async {
         guard !closed else { return }
         closed=true; resultTask?.cancel(); resultTask=nil; meter?.invalidate(); meter=nil
+        cancelWeather()
         await NavigationAudioCoordinator.teardown(disconnect: { await self.room.disconnect() }, quiesce: {
             if Self.currentAudioOwner==self.audioOwner {
                 Self.currentAudioOwner=nil
@@ -136,7 +147,13 @@ struct FishSessionToken:Decodable {
     private func finalTranscript(id:String,identity:Participant.Identity,text:String,isFinal:Bool) {
         // The host reads the turn's meaning; a finished owner turn only makes
         // the app ask sooner whether it was a request for directions.
-        guard !closed, Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:identity == room.localParticipant.identity,version:token?.navigation_version) else { return }
+        guard !closed else { return }
+        let isOwner = identity == room.localParticipant.identity
+        if token?.weather_version == 1,
+           weatherFinal.receive(id: id, text: text, isFinal: isFinal, isOwner: isOwner) {
+            cancelWeather()
+        }
+        guard Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:isOwner,version:token?.navigation_version) else { return }
         promptPollUntil=Date().addingTimeInterval(10)
     }
     /// Whether an offered verdict may be acted on now. One that cannot is left
@@ -160,9 +177,72 @@ struct FishSessionToken:Decodable {
             if status == 409 { handledNavigation.insert(verdict.id);continue }
             guard status == 204,Self.takesNavigation(closed:closed,silenced:navigationSilenced,prompting:session?.navigation.prompting == true,version:token.navigation_version,handled:handledNavigation.contains(verdict.id)) else { continue }
             handledNavigation.insert(verdict.id)
+            cancelWeather()
             session?.receiveNavigationIntent(id:"fish:" + verdict.id,intent:intent)
         }
     }
+    private func receiveWeather(_ verdicts: [WeatherVerdict], token: FishSessionToken) {
+        guard !closed, !navigationSilenced, token.weather_version == 1,
+              weatherInFlight == nil, let verdict = verdicts.first,
+              !handledWeather.contains(verdict.id), weatherFinal.matches(verdict.ownerTurn) else { return }
+        weatherInFlight = verdict.id
+        weatherTask = Task {
+            guard await sendWeather(verdict.id, token: token) == 204,
+                  weatherInFlight == verdict.id, !Task.isCancelled else {
+                if weatherInFlight == verdict.id, !Task.isCancelled { cancelWeather() }
+                return
+            }
+            weatherTimeout = Task {
+                do { try await Task.sleep(for: .seconds(18)) } catch { return }
+                guard weatherInFlight == verdict.id else { return }
+                weatherTask?.cancel()
+                await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token)
+            }
+            do {
+                let answer = try await weather.answer(verdict.intent)
+                try Task.checkCancellation()
+                guard weatherInFlight == verdict.id else { return }
+                weatherTimeout?.cancel()
+                await finishWeather(verdict.id, answer: answer, token: token)
+            } catch {
+                // A newer completed utterance, navigation, or End supersedes this lookup.
+            }
+        }
+    }
+
+    private func finishWeather(_ id: String, answer: String, token: FishSessionToken) async {
+        guard !closed, weatherInFlight == id else { return }
+        handledWeather.insert(id)
+        // The reply is idempotent. Retry a transport failure once while the
+        // acknowledged turn is still current.
+        if await sendWeather(id, answer: answer, token: token) == nil, weatherInFlight == id {
+            _ = await sendWeather(id, answer: answer, token: token)
+        }
+        if weatherInFlight == id { cancelWeather() }
+    }
+
+    private func sendWeather(_ id: String, answer: String? = nil, token: FishSessionToken) async -> Int? {
+        guard !closed, !Task.isCancelled else { return nil }
+        var body = ["id": id]
+        body["answer"] = answer
+        var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/weather"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5
+        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(body)
+        guard let (_, response) = try? await PrivateHTTP.data(for: request) else { return nil }
+        return (response as? HTTPURLResponse)?.statusCode
+    }
+
+    private func cancelWeather() {
+        weatherTask?.cancel()
+        weatherTask = nil
+        weatherTimeout?.cancel()
+        weatherTimeout = nil
+        weatherInFlight = nil
+    }
+
     struct NavigationVerdict:Decodable,Equatable { let id:String;let intent:String;let destination:String?;let option:Int? }
     private struct PlaceMatch:Decodable { let matches:[Int]?;let ask:[Int]? }
     static func placeMatch(_ data:Data,count:Int) throws -> NavigationMatch {
@@ -190,7 +270,10 @@ struct FishSessionToken:Decodable {
     }
     private func transcript(id:String,identity:Participant.Identity,text:String) {
         guard !closed else { return }
-        if identity==room.localParticipant.identity { lastUserSpeech=Date() }
+        if identity==room.localParticipant.identity {
+            lastUserSpeech=Date()
+            if token?.weather_version == 1 { weatherFinal.started(id: id) }
+        }
         session?.receiveFishTranscript(id:id,role:identity==room.localParticipant.identity ? "You":"Hermes",text:text)
     }
     private func updateState(_ state:String?) {
@@ -216,7 +299,21 @@ struct FishSessionToken:Decodable {
             catch { guard !closed else { return };session?.error="The microphone could not be changed.";completion?(false) }
         }
     }
-    struct DeferredResults:Decodable { let pending:Bool;let ready:[String];let navigation:[NavigationVerdict]? }
+    struct DeferredResults: Decodable {
+        let pending: Bool
+        let ready: [String]
+        let navigation: [NavigationVerdict]?
+        let weather: [WeatherVerdict]
+
+        init(from decoder: Decoder) throws {
+            enum Key: String, CodingKey { case pending, ready, navigation, weather }
+            let fields = try decoder.container(keyedBy: Key.self)
+            pending = try fields.decode(Bool.self, forKey: .pending)
+            ready = try fields.decode([String].self, forKey: .ready)
+            navigation = try fields.decodeIfPresent([NavigationVerdict].self, forKey: .navigation)
+            weather = (try? fields.decode([WeatherVerdict].self, forKey: .weather)) ?? []
+        }
+    }
     private func watchResults(_ token:FishSessionToken) {
         resultTask=Task { [weak self] in
             while !Task.isCancelled {
@@ -235,6 +332,7 @@ struct FishSessionToken:Decodable {
                     let results=try JSONDecoder().decode(DeferredResults.self,from:data)
                     await self.receiveNavigation(results.navigation ?? [])
                     guard !self.closed else { return }
+                    self.receiveWeather(results.weather, token: token)
                     if results.pending || !results.ready.isEmpty {
                         try await self.room.localParticipant.publish(data:Data("{\"type\":\"user.activity\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))
                     }
@@ -255,6 +353,7 @@ struct FishSessionToken:Decodable {
     }
     func end() {
         guard !closed else { return };closed=true;resultTask?.cancel();resultTask=nil;meter?.invalidate();meter=nil
+        cancelWeather()
         let token=self.token
         Task {
             try? await room.localParticipant.publish(data:Data("{\"type\":\"user.hangup\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))

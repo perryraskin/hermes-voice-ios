@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreLocation
 import SwiftUI
+import WeatherKit
 
 private let sage = Color(red:0.79,green:0.91,blue:0.74)
 private let surface = Color(red:0.063,green:0.078,blue:0.071)
@@ -160,6 +162,8 @@ struct SettingsView: View {
             NavigationLink { FishVoicePicker() } label: {
                 LabeledContent("Fish Audio voice", value: fishVoiceName.isEmpty ? "Agent default" : fishVoiceName)
             }.disabled(session.active)
+            WeatherLocationPermission()
+            WeatherAttributionLink()
         }; Text("Voice settings apply to new manual conversations and incoming Hermes calls.").font(.footnote).foregroundStyle(.secondary) }
         Section("Privacy") { Text("Tailscale connects to your private host. ElevenLabs conversations relay speech through the host; Fish Audio streams speech directly to Fish using short-lived WebRTC credentials. Hermes supplies replies through a dedicated authenticated callback. Fish audio recording is disabled. This app keeps the current transcript in memory.").font(.footnote) }
         if !session.error.isEmpty { Section("Connection details") { Text(session.error).foregroundStyle(.orange) } }
@@ -396,5 +400,61 @@ private struct GPTTaskControls: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+
+private struct WeatherAttributionLink: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var attribution: WeatherAttribution?
+
+    var body: some View {
+        Link(destination: attribution?.legalPageURL ?? URL(string: "https://weatherkit.apple.com/legal-attribution.html")!) {
+            if let attribution {
+                let mark = colorScheme == .dark ? attribution.combinedMarkDarkURL : attribution.combinedMarkLightURL
+                AsyncImage(url: mark) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFit().frame(height: 18).accessibilityLabel("Apple Weather")
+                    } else {
+                        Text("Apple Weather")
+                    }
+                }
+            } else {
+                Text("Apple Weather")
+            }
+        }
+        .task { attribution = try? await WeatherService.shared.attribution }
+    }
+}
+
+
+private struct WeatherLocationPermission: View {
+    @Environment(\.openURL) private var openURL
+    @StateObject private var permission = WeatherLocationAuthorization()
+
+    var body: some View {
+        switch permission.status {
+        case .notDetermined:
+            Button("Allow location for local weather") { permission.manager.requestWhenInUseAuthorization() }
+        case .denied, .restricted:
+            Button("Open iPhone Settings for location") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
+        default:
+            EmptyView()
+        }
+    }
+}
+
+@MainActor private final class WeatherLocationAuthorization: NSObject, ObservableObject, @preconcurrency CLLocationManagerDelegate {
+    let manager = CLLocationManager()
+    @Published private(set) var status: CLAuthorizationStatus = .notDetermined
+
+    override init() {
+        super.init()
+        status = manager.authorizationStatus
+        manager.delegate = self
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        status = manager.authorizationStatus
     }
 }
