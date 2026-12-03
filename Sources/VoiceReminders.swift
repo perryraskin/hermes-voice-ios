@@ -17,23 +17,6 @@ struct ReminderVerdict: Decodable {
     }
 }
 
-/// The one-time host claim and a matching final owner transcript both
-/// authorize the synchronous EventKit commit on the same actor.
-@MainActor final class ReminderTurnDelivery {
-    private var committedFinals = Set<String>()
-    private var claiming = false
-
-    func receive(_ verdict: ReminderVerdict, currentFinal: (String) -> String?,
-                 claim: () async -> Bool, save: () -> VoiceReminders.Reply) async -> VoiceReminders.Reply? {
-        guard !claiming, let final = currentFinal(verdict.ownerTurn), !committedFinals.contains(final) else { return nil }
-        claiming = true
-        defer { claiming = false }
-        guard await claim(), !Task.isCancelled, currentFinal(verdict.ownerTurn) == final else { return nil }
-        committedFinals.insert(final)
-        return save()
-    }
-}
-
 struct ReminderSchedule {
     enum Resolution {
         case due(DateComponents?)
@@ -185,11 +168,6 @@ struct ReminderSchedule {
     static let invalidTime = "I couldn’t pin down the time. Please ask again with a day and exact time."
     static let uncertain = "Please check Apple Reminders before asking me to save that again."
 
-    struct Reply {
-        let text: String
-        var clarifying = false
-    }
-
     private struct Pending {
         let title: String
         let day: Date?
@@ -219,44 +197,44 @@ struct ReminderSchedule {
         self.calendar = calendar
     }
 
-    func answer(_ verdict: ReminderVerdict) -> Reply {
+    func answer(_ verdict: ReminderVerdict) -> PhoneActionReply {
         let previous = pending
         pending = nil
-        if verdict.intent == .unsupported { return Reply(text: Self.unsupported) }
+        if verdict.intent == .unsupported { return PhoneActionReply(text: Self.unsupported) }
         let status = authorization()
-        guard status == .fullAccess else { return Reply(text: status == .notDetermined ? Self.setup : Self.denied) }
+        guard status == .fullAccess else { return PhoneActionReply(text: status == .notDetermined ? Self.setup : Self.denied) }
         let date = now()
         let local = calendar()
         let title: String
         let schedule: ReminderSchedule.Resolution
         if verdict.intent == .reminderTime {
             guard let previous, previous.expires > date, previous.calendar.timeZone == local.timeZone
-            else { return Reply(text: Self.invalidTime) }
+            else { return PhoneActionReply(text: Self.invalidTime) }
             title = previous.title
             schedule = ReminderSchedule.clarify(verdict.ownerTurn, day: previous.day, hour: previous.hour,
                                                 minute: previous.minute, now: date, calendar: previous.calendar)
         } else {
             guard let value = verdict.title, !value.isEmpty, value.count <= 200 else {
-                return Reply(text: Self.unsupported)
+                return PhoneActionReply(text: Self.unsupported)
             }
             title = value
             schedule = ReminderSchedule.resolve(verdict.timing, now: date, calendar: local)
         }
         switch schedule {
-        case .invalid: return Reply(text: Self.invalidTime)
+        case .invalid: return PhoneActionReply(text: Self.invalidTime)
         case .meridiem(let day, let hour, let minute):
             let time = minute == 0 ? String(hour) : String(format: "%d:%02d", hour, minute)
             pending = Pending(title: title, day: day, hour: hour, minute: minute,
                               expires: date.addingTimeInterval(45), calendar: local)
-            return Reply(text: "Did you mean \(time) AM or \(time) PM?", clarifying: true)
+            return PhoneActionReply(text: "Did you mean \(time) AM or \(time) PM?", clarifying: true)
         case .due(let due): return save(title, due: due, calendar: local)
         }
     }
 
-    private func save(_ title: String, due: DateComponents?, calendar: Calendar) -> Reply {
+    private func save(_ title: String, due: DateComponents?, calendar: Calendar) -> PhoneActionReply {
         let store = providedStore ?? EKEventStore()
         guard let list = store.defaultCalendarForNewReminders(), list.allowsContentModifications else {
-            return Reply(text: "I couldn’t save that. Set a writable default list in Apple Reminders.")
+            return PhoneActionReply(text: "I couldn’t save that. Set a writable default list in Apple Reminders.")
         }
         let reminder = EKReminder(eventStore: store)
         reminder.title = title
@@ -268,13 +246,13 @@ struct ReminderSchedule {
         do {
             try store.save(reminder, commit: true)
         } catch {
-            return Reply(text: Self.uncertain)
+            return PhoneActionReply(text: Self.uncertain)
         }
-        guard let date else { return Reply(text: "Saved “\(title)” in Apple Reminders.") }
+        guard let date else { return PhoneActionReply(text: "Saved “\(title)” in Apple Reminders.") }
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.setLocalizedDateFormatFromTemplate(due?.hour == nil ? "EEE MMM d" : "EEE MMM d jm")
-        return Reply(text: "Saved “\(title)” for \(formatter.string(from: date)).")
+        return PhoneActionReply(text: "Saved “\(title)” for \(formatter.string(from: date)).")
     }
 }

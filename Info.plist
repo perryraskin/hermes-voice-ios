@@ -33,6 +33,8 @@
 	<string>1</string>
 	<key>HermesPrivateHost</key>
 	<string>$(HERMES_PRIVATE_HOST)</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>Hermes uses timer alerts to ring when a timer you asked for finishes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Hermes connects privately to your Mac over Tailscale for voice conversations and call settings.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

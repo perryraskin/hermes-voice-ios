@@ -71,20 +71,20 @@ final class VoiceRemindersTests: XCTestCase {
     @MainActor func testReminderDeliveryRechecksCurrentOwnerFinalAndCommitsAtMostOnce() async throws {
         let words = "remind me to call the dentist"
         let request = try verdict("reminder", title: "call the dentist", timing: nil, owner: words)
-        let delivery = ReminderTurnDelivery()
+        let delivery = FinalOwnerTurnDelivery()
         var transcripts = WeatherFinalTurn()
         var claims = 0
         var writes = 0
         var supersedeAtClaim = false
 
-        func receive() async -> VoiceReminders.Reply? {
-            await delivery.receive(request, currentFinal: { text in
+        func receive() async -> PhoneActionReply? {
+            await delivery.receive(request.ownerTurn, currentFinal: { text in
                 transcripts.matchingFinalID(text)
             }, claim: {
                 claims += 1
                 if supersedeAtClaim { transcripts.started(id: "two") }
                 return true
-            }, save: {
+            }, act: {
                 writes += 1
                 return .init(text: "Saved.")
             })
@@ -133,15 +133,15 @@ final class VoiceRemindersTests: XCTestCase {
         let suffix = UUID().uuidString.prefix(8)
         let unscheduled = "call Mom QA \(suffix)"
         let scheduled = "call the dentist QA \(suffix)"
-        let delivery = ReminderTurnDelivery()
+        let delivery = FinalOwnerTurnDelivery()
         var sequence = 0
         var final = WeatherFinalTurn()
-        func turn(_ kind: String, title: String?, timing: String?, speech: String) async throws -> VoiceReminders.Reply {
+        func turn(_ kind: String, title: String?, timing: String?, speech: String) async throws -> PhoneActionReply {
             sequence += 1
             final.receive(id: String(sequence), text: speech, isFinal: true, isOwner: true)
             let parsed = try verdict(kind, title: title, timing: timing, owner: speech)
-            let answer = await delivery.receive(parsed, currentFinal: { final.matchingFinalID($0) },
-                                                claim: { true }, save: { reminders.answer(parsed) })
+            let answer = await delivery.receive(parsed.ownerTurn, currentFinal: { final.matchingFinalID($0) },
+                                                claim: { true }, act: { reminders.answer(parsed) })
             return try XCTUnwrap(answer)
         }
 

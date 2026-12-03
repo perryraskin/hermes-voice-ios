@@ -1,3 +1,4 @@
+import AlarmKit
 import EventKit
 import AVFoundation
 import CoreLocation
@@ -165,6 +166,7 @@ struct SettingsView: View {
             }.disabled(session.active)
             WeatherLocationPermission()
             ReminderPermission()
+            TimerPermission()
             WeatherAttributionLink()
         }; Text("Voice settings apply to new manual conversations and incoming Hermes calls.").font(.footnote).foregroundStyle(.secondary) }
         Section("Privacy") { Text("Tailscale connects to your private host. ElevenLabs conversations relay speech through the host; Fish Audio streams speech directly to Fish using short-lived WebRTC credentials. Hermes supplies replies through a dedicated authenticated callback. Fish audio recording is disabled. This app keeps the current transcript in memory.").font(.footnote) }
@@ -493,5 +495,36 @@ private struct ReminderPermission: View {
 
     private func refresh() {
         status = EKEventStore.authorizationStatus(for: .reminder)
+    }
+}
+
+
+private struct TimerPermission: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @State private var status = AlarmManager.shared.authorizationState
+
+    var body: some View {
+        Group {
+            switch status {
+            case .notDetermined:
+                Button("Allow timer alerts") {
+                    Task {
+                        _ = try? await AlarmManager.shared.requestAuthorization()
+                        status = AlarmManager.shared.authorizationState
+                    }
+                }
+                .accessibilityIdentifier("allow-timer-alerts")
+            case .authorized:
+                LabeledContent("Timer alerts", value: "Allowed")
+            default:
+                Button("Open iPhone Settings for timer alerts") {
+                    openURL(URL(string: UIApplication.openSettingsURLString)!)
+                }
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { status = AlarmManager.shared.authorizationState }
+        }
     }
 }
