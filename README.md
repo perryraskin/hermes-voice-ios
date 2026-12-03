@@ -18,6 +18,7 @@ A minimal native iPhone and CarPlay voice client for a dedicated [Hermes Agent](
 - Lock Screen and Dynamic Island Live Activities with status, timer and session controls.
 - CallKit integration: answer an incoming call and open Hermes to the ongoing session.
 - A private attention queue for agents. Calls require owner opt-in, a fresh driving signal, an urgent decision due within 30 minutes, and push availability. Offers are deduplicated and rate limited.
+- Apple Maps driving directions, and spoken Apple Weather in manual Fish conversations.
 - A Shortcuts action, **Set Hermes Driving Status**, for CarPlay connect/disconnect automations.
 
 ## Requirements
@@ -45,7 +46,7 @@ Package a device update with Coot:
 python3 scripts/package_release.py build /path/to/HermesVoice.ipa
 ```
 
-This generates the Xcode project, builds `Release`, and checks the exported IPA for the signed CarPlay entitlement, the CarPlay scene, and the signed Watch app and complication. To check an existing IPA, run `python3 scripts/package_release.py verify /path/to/HermesVoice.ipa`. Share the checked IPA and verify that the install manifest targets the iPhone bundle identifier before sending the link.
+This generates the Xcode project, builds `Release`, and checks the exported IPA for CarPlay and WeatherKit entitlements, the CarPlay scene, and the signed Watch app and complication. To check an existing IPA, run `python3 scripts/package_release.py verify /path/to/HermesVoice.ipa`. Share the checked IPA and verify that the install manifest targets the iPhone bundle identifier before sending the link.
 
 Simulator build:
 
@@ -70,6 +71,13 @@ chmod 600 ~/.config/hermes-voice/service.json
 The service binds to `127.0.0.1:12322`. Add a Tailscale Serve HTTPS mapping to that port without replacing unrelated mappings. In the app's Settings, enter your private `https://host.tailnet.ts.net:port` URL and device credential. `/health` is an unauthenticated connectivity check; private API routes require authentication. Pairing links require a one-time code and a configured private host.
 
 `HERMES_URL` points to the native profile API, ending in `/p/voice/v1`; `HERMES_KEY` belongs to that profile. `ELEVENLABS_KEY` is used for Scribe v2 realtime recognition and Eleven v4 Turbo synthesis. The transport requests priority service and low reasoning from Hermes. Keep all credentials, APNs keys and production configuration outside this repository.
+
+## Hands-free actions
+
+On a fresh install, pair with the private host, select **Fish Audio** in Hermes Settings, and start a conversation from the iPhone or CarPlay. Use a host that supports the same features as the installed app. Set up permissions on the iPhone before driving.
+
+- **Directions.** Ask “Take me to the nearest library” or give a place name. Allow location while using Hermes so it can search nearby and pick the closest matching branch. Hermes can ask which place you meant when distinct matches are plausible. It passes the selected place with its name to Apple Maps when available. In CarPlay it tries the native Maps handoff first, with the CarPlay driving link as a fallback.
+- **Weather.** Ask “Will it rain here today?”, “What’s the forecast in Boston this weekend?” or “Do I need a jacket tonight?” Hermes speaks conditions in Fahrenheit. For local questions, choose **Allow location for local weather** in Hermes Settings. Named places work without location access. A signed build needs the WeatherKit entitlement and WeatherKit enabled in **App Services** for its Apple App ID. The live simulator check returned HTTP 401 despite signed entitlement checks. Live Apple Weather sign-in on a physical iPhone remains unverified.
 
 ## Incoming calls while driving
 

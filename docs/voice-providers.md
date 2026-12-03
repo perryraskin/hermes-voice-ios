@@ -30,3 +30,10 @@ Fish's custom-LLM endpoint has a ten-second request deadline. The host waits up 
 During an active session, the updated app checks the private, device-authenticated `/v1/fish/sessions/{session}/results` route every two seconds. When the session is listening and recent user speech has stopped, it sends an opaque result marker through Fish's reliable `client-event` channel. The callback returns the stored answer for speech without starting another Hermes turn. Markers are scoped to the live session and cannot count as owner speech or decision confirmation. Polling stops when the session ends; this is not a scheduled agent task.
 
 Deploy the host and updated app together: older apps can hear the acknowledgement but cannot retrieve the deferred answer. Results are not a durable inbox after hangup. An interrupted or uncertain execution is reported without automatically repeating a potentially completed action. This avoids the provider timeout; it does not make a slow specialist consultation finish faster.
+
+
+### Fish on-device actions
+
+Manual Fish sessions negotiate directions and weather with the host. Directions use MapKit and the shared CarPlay scene. Weather also matches the latest owner transcript against finalized LiveKit transcription before the app acknowledges a verdict. Forecasts come from Apple Weather on the phone. The phone supplies the forecast and Fish speaks it through deferred result delivery.
+
+Deploy compatible app and host revisions together. Enable WeatherKit in the App ID’s App Services and sign with the WeatherKit entitlement for live forecasts. Local weather and nearby directions need location access. For setup steps and current device verification limits, see [Hands-free actions](../README.md#hands-free-actions).

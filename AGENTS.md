@@ -9,3 +9,6 @@ Documentation updates are tied to meaningful project changes; there is no recurr
 Run backend checks with `(cd server && ../.venv/bin/python -m unittest discover -v)`. Generate the Xcode project from `project.yml` after copying `Local.xcconfig.example` to ignored `Local.xcconfig`. Preserve the one shared voice session for CallKit, iPhone and CarPlay. Do not modify update-managed Hermes core. Obtain any permission still required for external actions; a call is not itself approval.
 
 For Hermes Voice device updates, run `python3 scripts/package_release.py build /path/to/HermesVoice.ipa` and share the verified export. Check that the hosted install manifest targets the iPhone app and that the hosted IPA matches the verified export.
+
+
+For each feature build, including timers and lights, review the working tree and preserve unrelated edits. Commit and push the shipped source and relevant README and setup documentation to the project remote. Verify local main matches the remote main tip before handback, report the shipped commit hashes and document changes, and list pending local edits separately. Ship each feature in its own verified installable build.
