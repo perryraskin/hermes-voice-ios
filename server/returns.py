@@ -149,24 +149,25 @@ class ReturnBridge:
 
     def fish_proposal(self, session):
         bound = self.bound(session)
-        return bound['proposal'], bound['latest_text'], self.result(bound['event_id'])
+        return bound['proposal'], bound['latest_text'], bound['proposal_seq']
 
-    async def fish_turn(self, session, text, verdict, expected, current):
+    async def fish_turn(self, session, text, verdict, expected, turn, current):
         # Only the authenticated Fish observation can call this. Its current
         # check belongs inside the send lock, next to the durable claim.
         async with self.lock:
             bound = self.bound(session)
             if not session.startswith('fish-voice-') or not current():
                 raise DecisionError('This call has a newer turn.')
-            previous, owner = expected
-            if (bound['proposal'], bound['latest_text']) != (previous, owner):
+            previous, _, _ = expected
+            if (bound['proposal'], bound['latest_text'], bound['proposal_seq']) != expected:
                 raise DecisionError('The pending decision changed.')
             existing = self.result(bound['event_id'])
             kind = verdict['intent']
             if existing['status'] != 'not_sent':
                 return existing
-            self.db.execute('UPDATE voice_bindings SET seq=seq+1,latest_text=?,proposal=?,proposal_seq=NULL '
-                            'WHERE session_id=?', (text, verdict.get('answer'), session))
+            proposal = verdict.get('answer')
+            self.db.execute('UPDATE voice_bindings SET seq=seq+1,latest_text=?,proposal=?,proposal_seq=? '
+                            'WHERE session_id=?', (text, proposal, turn if proposal else None, session))
             self.db.commit()
             if kind == 'confirm' and previous:
                 return await self._send(dict(bound, latest_text=text))

@@ -663,6 +663,21 @@ class FishCallbackTests(AioHTTPTestCase):
         for path in ['/health','/v1/fish/sessions','/v1/events','/v1/stream','/chat/completions']:
             self.assertEqual((await self.client.get(path)).status,404)
 
+    async def test_owner_history_recovers_after_revision_or_sliding_window(self):
+        sid = 'registered'
+        def history(*turns):
+            return [{'role': 'user', 'content': turn} for turn in turns]
+        self.assertTrue(self.bridge.note_owner_turn(sid, 'a', history('Send Nora')))
+        self.assertFalse(self.bridge.note_owner_turn(sid, 'b', history('Send Nora a note.')))
+        self.assertFalse(self.bridge.current_owner_turn(sid, 'a'))
+        self.assertFalse(self.bridge.current_owner_turn(sid, 'b'))
+        self.assertTrue(self.bridge.note_owner_turn(sid, 'c', history('Send Nora a note.', 'Leave it as a draft.')))
+        self.assertTrue(self.bridge.current_owner_turn(sid, 'c'))
+        self.assertTrue(self.bridge.note_owner_turn(sid, 'd', history('Leave it as a draft.', 'What else?')))
+        self.assertTrue(self.bridge.current_owner_turn(sid, 'd'))
+        self.assertFalse(self.bridge.note_owner_turn(sid, 'e', history('Send Nora', 'Yes.')))
+        self.assertFalse(self.bridge.current_owner_turn(sid, 'e'))
+
     async def test_task_handoff_confirmation_is_bound_to_one_finalized_turn(self):
         self.bridge.config.update(VOICE_TASKS_ENABLED=True, VOICE_DIRECT_T3_ENABLED=True)
         sid = 'fish-voice-task-e2e'
@@ -712,7 +727,7 @@ class FishCallbackTests(AioHTTPTestCase):
                 body['messages'][1]['content'] += ' '
                 self.assertEqual(await self.said(await self.send(body)), '')
                 body['messages'] = [{'role': 'user', 'content': 'Another unobserved older turn'}]
-                self.assertEqual(await self.said(await self.send(body)), '')
+                self.assertIn('repeat', await self.said(await self.send(body)))
                 self.assertEqual(len(launches), 1)
 
 
@@ -846,6 +861,21 @@ class IncomingFishTests(AioHTTPTestCase):
         self.assertEqual(self.app['returns'].result(bound['event_id'])['status'], 'not_sent')
         self.assertIsNone(bound['proposal'])
         self.assertFalse(trial.current_owner_turn(self.sid, 'a' * 64))
+
+    async def test_rewritten_history_invalidates_call_readback_without_muting_next_turn(self):
+        await self.make_call()
+        owner = 'Use staging.'
+        with patch('fish_trial.ask_model', return_value='{"intent":"prepare","answer":"Use staging."}'):
+            prepared = await self.observe(owner, 'a')
+        readback = (await prepared.json())['answer']
+        self.assertEqual((await self.observe('Use staging, pending QA.', 'b')).status, 409)
+        usurped = [{'role': 'user', 'content': 'Use staging, pending QA.'},
+                   {'role': 'user', 'content': owner},
+                   {'role': 'assistant', 'content': readback}]
+        with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}'):
+            response = await self.observe('You can send it.', 'c', usurped)
+        self.assertEqual(response.status, 200)
+        self.assertNotIn('Delivered', (await response.json())['answer'])
 
     async def test_partial_capable_session_cannot_even_classify_a_return(self):
         await self.make_call()

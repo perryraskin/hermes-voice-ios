@@ -181,7 +181,8 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_heard(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
         self.db.executescript('''
 CREATE TABLE IF NOT EXISTS fish_owner_turns (
-    session TEXT, owner_key TEXT, digest TEXT, owner_count INTEGER, PRIMARY KEY(session, owner_key));
+    session TEXT, owner_key TEXT, digest TEXT, owner_history TEXT, eligible INTEGER,
+    PRIMARY KEY(session, owner_key));
 CREATE TABLE IF NOT EXISTS fish_pending_handoff (
     session TEXT PRIMARY KEY, owner TEXT, readback TEXT, envelope TEXT, expires REAL);''')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_task_turns(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
@@ -384,30 +385,31 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
     def current_owner_turn(self, sid, digest):
         return self.db.execute(
             'SELECT 1 FROM fish_sessions WHERE id=? AND ended=0 AND expires>? AND ?='
-            '(SELECT digest FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 1)',
-            (sid, time.time(), digest, sid)).fetchone() is not None
+            '(SELECT CASE WHEN eligible THEN digest END FROM fish_owner_turns '
+            'WHERE session=? ORDER BY rowid DESC LIMIT 1)', (sid, time.time(), digest, sid)).fetchone() is not None
 
     def note_owner_turn(self, sid, digest, history):
-        # Retries may change assistant captions. Only the owner history can
-        # distinguish a fresh authorization from a replay.
-        owner = [turn['content'].strip() for turn in history if turn['role'] == 'user']
-        def owner_key(turns):
-            return hashlib.sha256(json.dumps(turns).encode()).hexdigest()
-
-        key = owner_key(owner)
+        # Store fingerprints only. A shortened window may still extend the
+        # most recent owner turns. A rewrite is an anchor, never approval.
+        owner = [hashlib.sha256(turn['content'].strip().encode()).hexdigest()
+                 for turn in history if turn['role'] == 'user']
+        owner_history = json.dumps(owner)
+        key = hashlib.sha256(owner_history.encode()).hexdigest()
         with self.db:
-            known = self.db.execute('SELECT digest FROM fish_owner_turns WHERE session=? AND owner_key=?',
+            known = self.db.execute('SELECT digest,eligible FROM fish_owner_turns WHERE session=? AND owner_key=?',
                                     (sid, key)).fetchone()
             if known:
-                return known[0] == digest
-            last = self.db.execute('SELECT owner_key,owner_count FROM fish_owner_turns WHERE session=? '
+                return bool(known[1] and known[0] == digest)
+            last = self.db.execute('SELECT owner_history FROM fish_owner_turns WHERE session=? '
                                    'ORDER BY rowid DESC LIMIT 1', (sid,)).fetchone()
-            # Fish supplies the complete conversation. A delayed callback
-            # must not replace a newer turn even if this digest is unseen.
-            if last and (len(owner) <= last[1] or owner_key(owner[:last[1]]) != last[0]):
-                return False
-            self.db.execute('INSERT INTO fish_owner_turns VALUES(?,?,?,?)', (sid, key, digest, len(owner)))
-        return True
+            previous = json.loads(last[0]) if last else []
+            eligible = not previous or any(previous[-count:] == owner[:count]
+                                           for count in range(1, min(len(previous)+1, len(owner))))
+            self.db.execute('INSERT INTO fish_owner_turns VALUES(?,?,?,?,?)',
+                            (sid, key, digest, owner_history, int(eligible)))
+            if not eligible:
+                self.db.execute('DELETE FROM fish_pending_handoff WHERE session=?', (sid,))
+        return eligible
 
     async def observation(self, request):
         from returns import DecisionError
@@ -440,11 +442,15 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         alert = {key: context[key] for key in ('title', 'body')}
         bridge = request.app['returns']
         try:
-            proposal, owner, _ = bridge.fish_proposal(row[0])
+            proposal, owner, proposal_turn = bridge.fish_proposal(row[0])
         except DecisionError:
-            proposal, owner = None, ''
+            proposal, owner, proposal_turn = None, '', None
             bridge = None
-        pending = proposal if proposal and fish_handoffs.readback_seen(
+        turns = self.db.execute('SELECT rowid FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 2',
+                                (sid,)).fetchall()
+        current_turn = turns[0][0]
+        prior_turn = turns[1][0] if len(turns) == 2 else None
+        pending = proposal if proposal and proposal_turn == prior_turn and fish_handoffs.readback_seen(
             history, owner, self.decision_readback(proposal)) else None
         question = fish_handoffs.question(fish_handoffs.RETURN_PROMPT, {
             'alert': alert, 'pending_decision': pending, 'conversation': fish_handoffs.reference(history[:-1]),
@@ -462,7 +468,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             answer = verdict.get('reply') or 'There is no originating T3 task attached to this call.'
         else:
             try:
-                result = await bridge.fish_turn(row[0], history[-1]['content'], verdict, (proposal, owner),
+                result = await bridge.fish_turn(row[0], history[-1]['content'], verdict,
+                                                (proposal, owner, proposal_turn), current_turn,
                                                 lambda: self.current_owner_turn(sid, digest))
                 answer = self.decision_answer(verdict, result)
             except DecisionError as error:
@@ -1049,7 +1056,10 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         started = time.monotonic()
         intent = {'intent': 'none'}
         if row[0].startswith('fish-voice-') and not self.note_owner_turn(sid, digest, history):
-            return await self.speak(request, '')
+            anchor = self.db.execute('SELECT digest,eligible FROM fish_owner_turns WHERE session=? '
+                                     'ORDER BY rowid DESC LIMIT 1', (sid,)).fetchone()
+            reply = 'Could you repeat that last part?' if anchor == (digest, 0) else ''
+            return await self.speak(request, reply)
         if (navigation in (1, 2) or self.handoffs_enabled(sid)) and not call:
             # The contextual app matches every action against its exact latest
             # finalized owner turn before sending an authenticated claim.
