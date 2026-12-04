@@ -133,7 +133,10 @@ Keep `FISH_API_KEY`, `FISH_AGENT_ID` and a separate random `FISH_CALLBACK_KEY` i
 
 `server/fish_tunnel.py` optionally maintains a Cloudflare quick tunnel for that callback and republishes the agent's callback URL when the tunnel restarts. Its launch service is a local deployment choice, not configured by cloning this repository. A tunnel restart can interrupt an ongoing session. The native Hermes endpoint remains private. Fish audio goes directly over WebRTC; the API key stays on the host. Fish sessions need no phone number and does not automatically purchase credit.
 
-For incoming Fish calls, the device sends the attention call ID when minting the session. The private host validates that call, binds the native session to its fixed decision origin and supplies its opening question. Authenticated provider callbacks record each new owner utterance once through a separate private observation endpoint. Read-back, a newer explicit confirmation, delivery receipt and task acknowledgment remain separate stages. Ending the session closes its decision binding. Callback credentials cannot publish attention events or mint device sessions.
+Fish understands a task handoff from the conversation. “Have someone trace why the sync broke” can start a T3 job, and “go with the second approach” can refer to an option already discussed. Messaging, calling, and spending requests get a spoken readback and a separate confirmation before handoff. An adjustment replaces the proposal and gets a fresh readback. Verified T3 start and iMessage receipt are spoken separately from task completion.
+
+For incoming Fish calls, the private host binds the call to its originating T3 task. The owner can respond naturally to the readback, for example “Pass that along exactly as you read it.” The host checks for a fresh finalized turn and sends the unchanged decision at most once. Delivery and acknowledgment by the original task remain separate. Ending the call closes the binding. Callback credentials cannot publish attention events or mint device sessions.
+
 
 ## CarPlay interface
 

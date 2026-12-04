@@ -97,6 +97,8 @@ class ReturnBridge:
 
     def heard(self, session, text):
         # A correction or a new question invalidates the previous read-back.
+        if session.startswith('fish-voice-'):
+            raise DecisionError('Fish decisions use finalized call observations.')
         if not affirmative(text):
             self.db.execute('UPDATE voice_bindings SET proposal=NULL,proposal_seq=NULL WHERE session_id=?', (session,))
         self.db.execute('UPDATE voice_bindings SET seq=seq+1,latest_text=? WHERE session_id=? AND active=1', (text, session))
@@ -127,6 +129,8 @@ class ReturnBridge:
             existing = self.result(event)
             if action == 'status' or existing['status'] != 'not_sent':
                 return existing
+            if session.startswith('fish-voice-'):
+                raise DecisionError('Fish decisions are authorized by the call observation.')
             if action == 'prepare':
                 if not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 4000:
                     raise DecisionError('Provide a concise decision to read back.')
@@ -141,31 +145,60 @@ class ReturnBridge:
                 raise DecisionError('Unknown voice decision operation.')
             if not bound['proposal'] or bound['seq'] <= bound['proposal_seq'] or not affirmative(bound['latest_text']):
                 raise DecisionError('Read back the decision and wait for a new explicit yes or send it. Nothing was sent.')
-            if bound['deadline'] <= time.time():
-                raise DecisionError('This decision deadline has passed. Recheck the task before acting.')
-            identifier = str(uuid.uuid4())
-            self.db.execute('INSERT INTO decisions(id,event_id,answer,confirmation,status,created) VALUES (?,?,?,?,?,?)',
-                            (identifier, event, bound['proposal'], bound['latest_text'], 'sending', time.time()))
+            return await self._send(bound)
+
+    def fish_proposal(self, session):
+        bound = self.bound(session)
+        return bound['proposal'], bound['latest_text'], self.result(bound['event_id'])
+
+    async def fish_turn(self, session, text, verdict, expected, current):
+        # Only the authenticated Fish observation can call this. Its current
+        # check belongs inside the send lock, next to the durable claim.
+        async with self.lock:
+            bound = self.bound(session)
+            if not session.startswith('fish-voice-') or not current():
+                raise DecisionError('This call has a newer turn.')
+            previous, owner = expected
+            if (bound['proposal'], bound['latest_text']) != (previous, owner):
+                raise DecisionError('The pending decision changed.')
+            existing = self.result(bound['event_id'])
+            kind = verdict['intent']
+            if existing['status'] != 'not_sent':
+                return existing
+            self.db.execute('UPDATE voice_bindings SET seq=seq+1,latest_text=?,proposal=?,proposal_seq=NULL '
+                            'WHERE session_id=?', (text, verdict.get('answer'), session))
             self.db.commit()
-            message = ('Hermes Voice owner decision\n'
-                       f'Decision ID: {identifier}\nEvent ID: {event}\nQuestion: {bound["title"]}\n'
-                       f'Perry confirmed this read-back by voice: {json.dumps(bound["proposal"])}\n'
-                       'Use this only for the originating question. Do not widen scope or bypass a pending tool approval. '
-                       'Check current task state before continuing; if the decision is stale, ambiguous or outside the existing authorization, stop and clarify. '
-                       'Acknowledge receipt before proceeding, using your existing local producer credential:\n'
-                       f'scripts/attention acknowledge --source t3 --decision-id {identifier} --status accepted --note "Received; applying to the original question."\n'
-                       'Run that command from the Hermes Voice repository, or use the absolute publisher path from the owner-attention skill. '
-                       'Use needs_clarification or declined instead of accepted when appropriate. '
-                       'After acknowledgment, resume only the authorized task. Do not ask Perry the same question again unless something materially changed.')
-            try:
-                receipt = await self.delivery.send(bound['thread_id'], message)
-                self.db.execute("UPDATE decisions SET status='delivered',receipt=? WHERE id=?", (json.dumps(receipt), identifier))
-                self.db.commit()
-            except BaseException:
-                self.db.execute("UPDATE decisions SET status='delivery_unknown' WHERE id=?", (identifier,))
-                self.db.commit()
-                raise
-            return self.result(event)
+            if kind == 'confirm' and previous:
+                return await self._send(dict(bound, latest_text=text))
+            return existing
+
+    async def _send(self, bound):
+        event = bound['event_id']
+        if bound['deadline'] <= time.time():
+            raise DecisionError('This decision deadline has passed. Recheck the task before acting.')
+        identifier = str(uuid.uuid4())
+        self.db.execute('INSERT INTO decisions(id,event_id,answer,confirmation,status,created) VALUES (?,?,?,?,?,?)',
+                        (identifier, event, bound['proposal'], bound['latest_text'], 'sending', time.time()))
+        self.db.commit()
+        message = ('Hermes Voice owner decision\n'
+                   f'Decision ID: {identifier}\nEvent ID: {event}\nQuestion: {bound["title"]}\n'
+                   f'Perry confirmed this read-back by voice: {json.dumps(bound["proposal"])}\n'
+                   'Use this only for the originating question. Do not widen scope or bypass a pending tool approval. '
+                   'Check current task state before continuing; if the decision is stale, ambiguous or outside the existing authorization, stop and clarify. '
+                   'Acknowledge receipt before proceeding, using your existing local producer credential:\n'
+                   f'scripts/attention acknowledge --source t3 --decision-id {identifier} --status accepted --note "Received; applying to the original question."\n'
+                   'Run that command from the Hermes Voice repository, or use the absolute publisher path from the owner-attention skill. '
+                   'Use needs_clarification or declined instead of accepted when appropriate. '
+                   'After acknowledgment, resume only the authorized task. Do not ask Perry the same question again unless something materially changed.')
+        try:
+            receipt = await self.delivery.send(bound['thread_id'], message)
+            self.db.execute("UPDATE decisions SET status='delivered',receipt=? WHERE id=?", (json.dumps(receipt), identifier))
+            self.db.commit()
+        except BaseException:
+            self.db.execute("UPDATE decisions SET status='delivery_unknown' WHERE id=?", (identifier,))
+            self.db.commit()
+            raise
+        return self.result(event)
 
     def acknowledge(self, source, identifier, status, note):
         row = self.db.execute('SELECT d.*,e.source FROM decisions d JOIN events e ON e.id=d.event_id WHERE d.id=?', (identifier,)).fetchone()

@@ -164,7 +164,7 @@ def validate_action(value, turn, *, now, options=(), reminder=False, weather=Fal
     return {"intent": "none"} if kind == "none" else {"intent": "unavailable"}
 
 
-def action_question(context, *, reminder, weather, lights, lights_prompt):
+def action_question(context, *, reminder, weather, lights, lights_prompt, handoffs=''):
     prompts = [ROUTE_PROMPT]
     if reminder:
         prompts.append(REMINDER_PROMPT)
@@ -172,4 +172,6 @@ def action_question(context, *, reminder, weather, lights, lights_prompt):
         prompts.append(WEATHER_PROMPT)
     if lights:
         prompts.extend((lights_prompt, LIGHT_WRITE_SCOPE))
+    if handoffs:
+        prompts.append(handoffs)
     return '\n\n'.join(prompts) + '\n\n' + json.dumps(context, ensure_ascii=False, separators=(",", ":"))

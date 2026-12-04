@@ -487,7 +487,7 @@ class OwnerIngressTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
             async def json(self):
-                return {'context': {'body': 'Approve the existing action?'}}
+                return {'answer': 'Roll it back. Should I send that to the original T3 task?'}
 
             @property
             async def content(self):
@@ -506,6 +506,6 @@ class OwnerIngressTests(unittest.IsolatedAsyncioTestCase):
         with patch('fish_trial.ClientSession', connect), patch.object(voice_tasks, 'record') as record:
             await trial.generate_once(key, 'fish-voice-call', 'Go ahead and roll it back.')
         record.assert_not_called()
-        owner_content = requests[1][1]['messages'][0]['content']
-        self.assertIn('wait for a new explicit confirmation', owner_content)
-        self.assertIn('Go ahead and roll it back.', owner_content)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][1]['history'][-1]['content'], 'Go ahead and roll it back.')
+        self.assertIn('Should I send that', trial.runs[key]['chunks'][0])

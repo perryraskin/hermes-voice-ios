@@ -1,3 +1,4 @@
+import sqlite3
 import asyncio,json,time,unittest
 from pathlib import Path
 import tempfile
@@ -662,6 +663,56 @@ class FishCallbackTests(AioHTTPTestCase):
         for path in ['/health','/v1/fish/sessions','/v1/events','/v1/stream','/chat/completions']:
             self.assertEqual((await self.client.get(path)).status,404)
 
+    async def test_task_handoff_confirmation_is_bound_to_one_finalized_turn(self):
+        self.bridge.config.update(VOICE_TASKS_ENABLED=True, VOICE_DIRECT_T3_ENABLED=True)
+        sid = 'fish-voice-task-e2e'
+        self.bridge.db.execute("UPDATE fish_sessions SET native_id=?, final_only=1, navigation_version=2, timezone='UTC'", (sid,))
+        self.bridge.db.commit()
+        self.intent_reply = lambda context: (json.dumps({'intent': 'handoff_confirm'})
+                                             if context['pending_handoff'] else
+                                             json.dumps({'intent': 'handoff', 'route': 't3', 'effect': 'external',
+                                                         'goal': 'Send Morgan the corrected agenda'}))
+        owner = {'role': 'user', 'content': 'Get Morgan the corrected agenda.'}
+        later = {'role': 'user', 'content': 'You can go ahead and pass it along.'}
+        launches = []
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            database = path / 'fish.db'
+            trial_db = sqlite3.connect(database)
+            self.bridge.db.backup(trial_db)
+            self.bridge.db.close()
+            self.bridge.db = trial_db
+            (path/'service.json').write_text(json.dumps({'FISH_TRIAL_DB': str(database)}))
+            with patch.object(voice_tasks, 'DATABASE', path/'tasks.db'), patch.object(voice_tasks, 'STATE_DIR', path):
+                voice = voice_tasks.VoiceTool(
+                    voice_tasks.Transcripts(voice_tasks.DATABASE),
+                    lambda *_: self.fail('Incorrect delivery route'), direct_enabled=lambda: True,
+                    route=lambda _, envelope: launches.append(envelope) or
+                    {'status': 't3_started', 'title': 'Send agenda', 'project': 'Work'})
+                async def native(request):
+                    body = await request.json()
+                    content = body['messages'][0]['content']
+                    voice.observe(platform='api_server', session_id=sid, turn_id='gateway-turn', user_message=content)
+                    result = voice.assign({}, session_id=sid, turn_id='gateway-turn')
+                    self.assertEqual(json.loads(result)['status'], 't3_started')
+                    return web.Response(text='data: [DONE]\n\n', content_type='text/event-stream')
+                self.native_handler = native
+                body = self.body()
+                body['messages'] = [owner]
+                reply = await self.said(await self.send(body))
+                self.assertIn('Send Morgan the corrected agenda', reply)
+                self.assertEqual(launches, [])
+                body['messages'] = [owner, {'role': 'assistant', 'content': reply}, later]
+                receipt = await self.said(await self.send(body))
+                self.assertIn('Started one T3 job', receipt)
+                self.assertEqual(len(launches), 1)
+                self.assertEqual(launches[0]['confirmation'], later['content'])
+                self.assertEqual(launches[0]['goal'], 'Send Morgan the corrected agenda')
+                self.assertEqual(await self.said(await self.send(body)), receipt)
+                body['messages'][1]['content'] += ' '
+                self.assertEqual(await self.said(await self.send(body)), '')
+                self.assertEqual(len(launches), 1)
+
 class IncomingFishTests(AioHTTPTestCase):
     async def get_application(self):
         from app import create_app
@@ -684,7 +735,9 @@ class IncomingFishTests(AioHTTPTestCase):
             async def __aexit__(self,*args):pass
             def post(self,*args,**kwargs):outer.payload=kwargs.get('json');return Response()
         from unittest.mock import patch
-        with patch('fish_trial.ClientSession',return_value=HTTP()):
+        with patch('fish_trial.ClientSession',return_value=HTTP()), patch.object(
+                FishTrial, 'provider_final_version', return_value=7), patch.object(
+                FishTrial, 'published_version', return_value=7):
             response=await self.client.post('/v1/fish/sessions',headers={'Authorization':'Bearer owner-test'},json={'call_id':self.call, **options})
             self.assertEqual(response.status,200)
         self.sid=self.payload['llm_extra_body']['bridge_session']
@@ -733,29 +786,72 @@ class IncomingFishTests(AioHTTPTestCase):
             result = await self.client.get(endpoint, headers={'Authorization': 'Bearer owner-test'})
             self.assertEqual(result.status, 502)
 
-    async def observe(self,text,digest):
-        return await self.client.post('/v1/fish/observation',headers={'Authorization':'Bearer callback-test'},json={'session':self.sid,'text':text,'digest':digest*64})
-    async def decision(self,action,answer=None):
-        body={'session_id':self.native,'action':action}
-        if answer:body['answer']=answer
-        r=await self.client.post('/v1/voice/decision',headers={'Authorization':'Bearer voice-test'},json=body)
-        return r,await r.json()
+    async def observe(self, text, digest, history=(), *, register=True):
+        history = [*history, {'role': 'user', 'content': text}]
+        if register:
+            self.app['fish_trial'].note_owner_turn(self.sid, digest * 64, history)
+        return await self.client.post('/v1/fish/observation', headers={'Authorization': 'Bearer callback-test'},
+                                      json={'session': self.sid, 'history': history, 'digest': digest * 64})
+
+    async def decision(self, action, answer=None):
+        body = {'session_id': self.native, 'action': action}
+        if answer:
+            body['answer'] = answer
+        return await self.client.post('/v1/voice/decision', headers={'Authorization': 'Bearer voice-test'}, json=body)
+
     async def test_incoming_context_and_confirmed_return_share_original_call(self):
         await self.make_call()
-        self.assertIn('Approve the preview?',self.payload['overrides']['first_message'])
+        self.assertIn('Approve the preview?', self.payload['overrides']['first_message'])
         self.assertFalse(self.payload['record_audio'])
-        self.assertEqual((await self.observe('Publish the preview.','a')).status,200)
-        await self.observe('Publish the preview.','a')
-        binding=self.app['returns'].bound(self.native);self.assertEqual(binding['seq'],1)
-        r,d=await self.decision('prepare','Publish the preview.');self.assertEqual(d['status'],'awaiting_confirmation')
-        r,d=await self.decision('confirm');self.assertEqual(r.status,409)
-        self.assertEqual((await self.observe('Yes, send it.','b')).status,200)
         class Delivery:
             def __init__(self):self.sent=[]
-            async def send(self,thread,message):self.sent.append((thread,message));return {'accepted':True}
-        delivery=Delivery();self.app['returns'].delivery=delivery
-        r,d=await self.decision('confirm');self.assertEqual(d['status'],'delivered')
-        await self.decision('confirm');self.assertEqual(len(delivery.sent),1);self.assertEqual(delivery.sent[0][0],self.thread)
+            async def send(self, thread, message):
+                self.sent.append((thread, message))
+                return {'accepted': True}
+        delivery=Delivery()
+        self.app['returns'].delivery=delivery
+        owner = 'Publish the preview.'
+        with patch('fish_trial.ask_model', return_value='{"intent":"prepare","answer":"Publish the preview."}'):
+            response = await self.observe(owner, 'a')
+        self.assertEqual(response.status, 200)
+        readback = (await response.json())['answer']
+        self.assertIn(owner, readback)
+        self.assertEqual((await self.observe(owner, 'a')).status, 409)
+        self.assertEqual((await self.decision('confirm')).status, 409)
+        self.assertEqual((await self.decision('prepare', 'Different decision.')).status, 409)
+        self.assertEqual(delivery.sent, [])
+        with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}') as model:
+            utterance = 'You have my permission to pass that back.'
+            history = [{'role': 'user', 'content': owner}, {'role': 'assistant', 'content': readback}]
+            response = await self.observe(utterance, 'b', history)
+            self.assertEqual(response.status, 200)
+            self.assertIn('Delivered', (await response.json())['answer'])
+            self.assertIn('pending_decision', model.call_args.args[2])
+            self.assertEqual((await self.observe(utterance, 'b', history)).status, 409)
+        self.assertEqual(len(delivery.sent), 1)
+        self.assertEqual(delivery.sent[0][0], self.thread)
+
+    async def test_call_confirmation_without_readback_is_a_noop(self):
+        await self.make_call()
+        trial = self.app['fish_trial']
+        with patch('fish_trial.ask_model', return_value='{"intent":"prepare","answer":"Use staging."}'):
+            self.assertEqual((await self.observe('Go with staging.', 'a')).status, 200)
+        with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}'):
+            self.assertEqual((await self.observe('Please pass that on.', 'b',
+                                               [{'role': 'user', 'content': 'Go with staging.'}])).status, 200)
+        bound = self.app['returns'].bound(self.native)
+        self.assertEqual(self.app['returns'].result(bound['event_id'])['status'], 'not_sent')
+        self.assertIsNone(bound['proposal'])
+        self.assertFalse(trial.current_owner_turn(self.sid, 'a' * 64))
+
+    async def test_partial_capable_session_cannot_even_classify_a_return(self):
+        await self.make_call()
+        self.app['fish_trial'].db.execute('UPDATE fish_sessions SET final_only=0')
+        with patch('fish_trial.ask_model') as model:
+            response = await self.observe('Send the decision.', 'b', register=False)
+            self.assertIn('finalized', (await response.json())['answer'])
+            model.assert_not_called()
+
     async def test_deferred_results_require_device_auth_and_live_session(self):
         await self.make_call()
         db=self.app['fish_trial'].db
