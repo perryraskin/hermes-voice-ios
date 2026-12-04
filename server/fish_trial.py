@@ -8,7 +8,7 @@ from pathlib import Path
 import voice_tasks
 from urllib.parse import urlsplit
 from aiohttp import web,ClientError,ClientSession,ClientTimeout
-from voice_lights import HomeLights, LIGHTS_INTENT_PROMPT, LIGHTS_UNDELIVERED, LIGHTS_UNCERTAIN, parse_lights
+from voice_lights import HomeLights, LIGHTS_INTENT_PROMPT, LIGHTS_UNDELIVERED, LIGHTS_UNCERTAIN, validate_plan
 from voice_reminders import REMINDER_INTENT_PROMPT, REMINDER_KINDS, REMINDER_UNDELIVERED, parse_reminder
 from voice_weather import WEATHER_INTENT_PROMPT, WEATHER_UNDELIVERED, parse_weather_intent
 
@@ -519,8 +519,12 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 "WHERE id=:sid AND ended=0 AND expires>:now)", key
             ).fetchone())
 
-        answer = await self.lights.answer(json.loads(claimed[0]), active)
+        plan = json.loads(claimed[0])
+        answer, changed = await self.lights.answer(plan, active)
         with self.db:
+            if changed:
+                self.db.execute("UPDATE fish_navigation SET intent=json_set(intent,'$.changed',json(?)) "
+                                "WHERE session=? AND digest=?", (json.dumps(changed), row[0], digest))
             if active():
                 self.db.execute(
                     "UPDATE fish_runs SET status='done',response=? WHERE session=? AND digest=? AND status='pending'",
@@ -564,16 +568,32 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 "ORDER BY n.rowid DESC LIMIT 1", (sid, sid, digest)).fetchone()
             pending = bool(previous and previous[0] and previous[2] and arrived-previous[1] < 45)
             context['pending_reminder_time'] = pending
+        lighting_catalog = None
         if lights_enabled:
             prompt += '\n'+LIGHTS_INTENT_PROMPT
+            lighting_catalog = await self.lights.snapshot()
+            context['lighting_catalog'] = ([light.model_data() for light in lighting_catalog]
+                                           if lighting_catalog is not None else None)
+            changes = self.db.execute(
+                "SELECT intent FROM fish_navigation WHERE session=? AND created>? "
+                "AND json_type(intent,'$.changed')='array' ORDER BY rowid DESC LIMIT 4",
+                (sid, arrived - 300)
+            ).fetchall()
+            context['lighting_changes'] = [
+                {key: change[key] for key in ('action', 'changed', 'brightness_pct', 'rgb_color') if key in change}
+                for row in reversed(changes) for change in (json.loads(row[0]),)
+            ]
         question=prompt+'\n\n'+json.dumps(context,ensure_ascii=False)
         try:
             async with ClientSession() as http:
-                content=await ask_model(http,self.config,question,float(self.config.get('FISH_NAVIGATION_SECONDS',3)))
+                timeout = float(self.config.get('FISH_NAVIGATION_SECONDS', 3))
+                if lights_enabled:
+                    timeout = max(timeout, 4.25)
+                content = await ask_model(http, self.config, question, timeout)
                 value = model_json(content) or {}
                 weather = parse_weather_intent(value) if weather_enabled else None
                 reminder = parse_reminder(value, history[-1]['content'], pending) if reminder_enabled else None
-                lights = parse_lights(value, history[-1]['content']) if lights_enabled else None
+                lights = validate_plan(value, lighting_catalog or []) if lights_enabled else None
                 if lights:
                     lights['owner_turn'] = history[-1]['content']
                 intent = lights or reminder or ({**weather, 'owner_turn':history[-1]['content']} if weather else
@@ -584,8 +604,13 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         # answered: a slow verdict never overrides a later turn.
         later=self.db.execute('SELECT 1 FROM fish_navigation WHERE session=? AND rowid>(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?)',(sid,sid,digest)).fetchone()
         state='none' if intent['intent']=='none' else 'superseded' if later else 'waiting'
+        deadline = time.time() + float(self.config.get('FISH_NAVIGATION_DELIVERY_SECONDS', 6))
+        if lights_enabled:
+            # The catalog read and longer model budget share Fish's callback deadline.
+            deadline = min(deadline, arrived + 9)
         self.db.execute('UPDATE fish_navigation SET intent=?,state=?,deadline=? WHERE session=? AND digest=?',
-                        (json.dumps(intent),state,time.time()+float(self.config.get('FISH_NAVIGATION_DELIVERY_SECONDS',6)),sid,digest));self.db.commit()
+                        (json.dumps(intent), state, deadline, sid, digest))
+        self.db.commit()
         return intent
 
     async def navigation_turn(self, sid, digest, history, weather_enabled=False, reminder_enabled=False, lights_enabled=False):
