@@ -1,4 +1,4 @@
-"""Home Assistant lighting for finalized Fish turns. The model never sees IDs or credentials."""
+"""Home Assistant lighting for finalized Fish turns. Credentials stay on the host."""
 import asyncio
 from dataclasses import dataclass
 import re
