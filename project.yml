@@ -1,3 +1,4 @@
+include: [SimulatorHotReload/config.yml]
 name: HermesVoice
 configs:
   Debug: debug

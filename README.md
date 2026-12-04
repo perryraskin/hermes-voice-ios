@@ -48,6 +48,19 @@ python3 scripts/package_release.py build /path/to/HermesVoice.ipa
 
 This generates the Xcode project, builds `Release`, and checks the exported IPA for CarPlay and WeatherKit entitlements, the CarPlay scene, and the signed Watch app and complication. To check an existing IPA, run `python3 scripts/package_release.py verify /path/to/HermesVoice.ipa`. Share the checked IPA and verify that the install manifest targets the iPhone bundle identifier before sending the link.
 
+### Simulator hot reload
+
+Install the shared InjectionLite runtime on your Mac, regenerate with XcodeGen,
+and run the HermesVoice scheme in Debug on an iOS simulator. Save a SwiftUI
+layout or method-body edit to see it in the running app. Rebuild after changing
+stored properties, signatures, or assets.
+
+`SimulatorHotReload/config.yml` limits the compiler and linker settings and
+build-log resource to Debug on the simulator. The Swift runtime loader also
+requires `DEBUG && targetEnvironment(simulator)`. Device and Release builds
+use the standard SwiftUI `WindowGroup`, including the Release build used by
+`scripts/package_release.py`.
+
 Simulator build:
 
 ```sh

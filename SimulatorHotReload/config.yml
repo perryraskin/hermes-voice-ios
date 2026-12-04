@@ -1,0 +1,17 @@
+targets:
+  HermesVoice:
+    sources:
+      - AppWindow.swift
+    settings:
+      configs:
+        Debug:
+          'OTHER_LDFLAGS[sdk=iphonesimulator*]': $(inherited) -Xlinker -interposable
+          'EMIT_FRONTEND_COMMAND_LINES[sdk=iphonesimulator*]': YES
+          'SWIFT_ENABLE_OPAQUE_TYPE_ERASURE[sdk=iphonesimulator*]': YES
+    postBuildScripts:
+      - name: Locate Simulator hot reload build logs
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "$CONFIGURATION-$PLATFORM_NAME" = Debug-iphonesimulator ]; then
+            printf '%s\n' "$SRCROOT" "${OBJROOT%/Build/Intermediates.noindex}/Logs/Build" > "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/SimulatorHotReload.paths"
+          fi
