@@ -8,6 +8,7 @@ from aiohttp import ClientSession
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from app import create_app
+from fish_events import FishSpeech
 from voice_weather import WEATHER_UNDELIVERED, parse_weather_intent
 
 
@@ -38,6 +39,8 @@ class WeatherTransportTests(AioHTTPTestCase):
         app = create_app({'ATTENTION_DB': ':memory:', 'DEVICE_TOKEN': 'test-device',
                           'FISH_CALLBACK_KEY': 'test-callback', 'FISH_NAVIGATION_DELIVERY_SECONDS': 0.4})
         self.trial = app['fish_trial']
+        self.speech_events = {}
+        self.trial.provider_speech = AsyncMock()
         self.trial.db.execute(
             'INSERT INTO fish_sessions(id,native_id,fish_id,expires,navigation_version,weather_version) '
             'VALUES(?,?,?,?,1,1)', ('bridge', 'native', 'fish', time.time()+60)
@@ -56,6 +59,11 @@ class WeatherTransportTests(AioHTTPTestCase):
     town_turn = 'Will I need a jacket in Miami tomorrow?'
 
     async def callback(self, text):
+        if text not in self.speech_events:
+            number = len(self.speech_events)+1
+            self.speech_events[text] = FishSpeech(f'{number:064x}', number, float(number), None,
+                                                   [{'role':'user','content':text}])
+        self.trial.provider_speech.return_value = self.speech_events[text]
         async with ClientSession() as client:
             async with client.post(self.callback_server.make_url('/v1/chat/completions'),
                                    headers={'Authorization': 'Bearer test-callback'},

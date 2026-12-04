@@ -239,7 +239,7 @@ def claim_fish_delivery(store, request_id, envelope, status):
                 db.execute('BEGIN IMMEDIATE')
                 turn = db.execute(
                     'SELECT 1 FROM fish_sessions WHERE id=? AND native_id=? AND ended=0 AND final_only=1 AND expires>? '
-                    'AND ?=(SELECT CASE WHEN eligible THEN digest END FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 1)',
+                    'AND ?=(SELECT digest FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 1)',
                     (envelope['fish_session'], envelope['fish_native'], time.time(), envelope['fish_turn'],
                      envelope['fish_session'])).fetchone()
                 return turn is not None and store.claim_delivery(request_id, status=status)

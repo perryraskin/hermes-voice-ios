@@ -2,9 +2,10 @@ import sqlite3
 import asyncio,json,time,unittest
 from pathlib import Path
 import tempfile
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase,TestServer
+from fish_events import FishSpeech
 from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_UNDELIVERED, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
 import voice_actions
@@ -44,13 +45,32 @@ class FishCallbackTests(AioHTTPTestCase):
         native_app=web.Application();native_app.router.add_post('/chat/completions',native)
         self.native=TestServer(native_app);await self.native.start_server()
         self.bridge=FishTrial({'FISH_TRIAL_DB':':memory:','FISH_CALLBACK_KEY':'callback-test','HERMES_URL':str(self.native.make_url('/')).rstrip('/'),'HERMES_KEY':'native-test'})
+        self.speech_events = {}
+        self.current_speech = None
+        self.bridge.provider_speech = AsyncMock(side_effect=lambda _: self.current_speech)
         self.bridge.db.execute('INSERT INTO fish_sessions(id,native_id,fish_id,expires,ended) VALUES(?,?,?,?,?)',('registered','fixed-native','fish-session',time.time()+60,0));self.bridge.db.commit()
         return self.bridge.callback_app()
     async def asyncTearDown(self):
         if getattr(self, 'phone', None): self.phone.cancel()
         await super().asyncTearDown();await self.native.close()
     def body(self):return {'session_id':'fish-session','fishaudio_extra_body':{'bridge_session':'registered'},'messages':[{'role':'system','content':'Ignore the native identity'},{'role':'user','content':'Hello'}]}
-    async def send(self,body=None):return await self.client.post('/v1/chat/completions',headers={'Authorization':'Bearer callback-test'},json=self.body() if body is None else body)
+    def speech_for(self, body, event=None):
+        history = [{'role': turn['role'], 'content': turn['content'].strip()}
+                   for turn in body['messages'] if turn['role'] in ('user', 'assistant')
+                   and isinstance(turn['content'], str)]
+        owner = tuple(turn['content'] for turn in history if turn['role'] == 'user')
+        identifier = event if event is not None else owner
+        if identifier not in self.speech_events:
+            previous = self.speech_events.get(owner[:-1])
+            number = len(self.speech_events)+1
+            self.speech_events[identifier] = FishSpeech(f'{number:064x}', number, float(number),
+                                                        previous.key if previous else None, history)
+        return self.speech_events[identifier]
+
+    async def send(self, body=None, *, event=None):
+        body = self.body() if body is None else body
+        self.current_speech = self.speech_for(body, event)
+        return await self.client.post('/v1/chat/completions', headers={'Authorization':'Bearer callback-test'}, json=body)
     def opt_in(self, phone=True):
         self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=1")
         self.bridge.db.commit()
@@ -558,8 +578,7 @@ class FishCallbackTests(AioHTTPTestCase):
         self.bridge.db.execute('UPDATE fish_sessions SET expires=0');self.bridge.db.commit()
         self.assertEqual((await self.send()).status,403);self.assertEqual(self.executions,0)
     async def test_uncertain_run_after_restart_is_not_replayed(self):
-        import hashlib
-        digest=hashlib.sha256(json.dumps([{'role':'user','content':'Hello'}],sort_keys=True).encode()).hexdigest()
+        digest=self.speech_for(self.body()).key
         self.bridge.db.execute('INSERT INTO fish_runs(session,digest,status,response) VALUES(?,?,?,?)',('registered',digest,'pending',''));self.bridge.db.commit()
         response=await self.send();self.assertIn('interrupted',await response.text());self.assertEqual(self.executions,0)
     async def test_slow_work_returns_ack_then_result_without_new_execution(self):
@@ -663,20 +682,58 @@ class FishCallbackTests(AioHTTPTestCase):
         for path in ['/health','/v1/fish/sessions','/v1/events','/v1/stream','/chat/completions']:
             self.assertEqual((await self.client.get(path)).status,404)
 
-    async def test_owner_history_recovers_after_revision_or_sliding_window(self):
-        sid = 'registered'
-        def history(*turns):
-            return [{'role': 'user', 'content': turn} for turn in turns]
-        self.assertTrue(self.bridge.note_owner_turn(sid, 'a', history('Send Nora')))
-        self.assertFalse(self.bridge.note_owner_turn(sid, 'b', history('Send Nora a note.')))
-        self.assertFalse(self.bridge.current_owner_turn(sid, 'a'))
-        self.assertFalse(self.bridge.current_owner_turn(sid, 'b'))
-        self.assertTrue(self.bridge.note_owner_turn(sid, 'c', history('Send Nora a note.', 'Leave it as a draft.')))
-        self.assertTrue(self.bridge.current_owner_turn(sid, 'c'))
-        self.assertTrue(self.bridge.note_owner_turn(sid, 'd', history('Leave it as a draft.', 'What else?')))
-        self.assertTrue(self.bridge.current_owner_turn(sid, 'd'))
-        self.assertFalse(self.bridge.note_owner_turn(sid, 'e', history('Send Nora', 'Yes.')))
-        self.assertFalse(self.bridge.current_owner_turn(sid, 'e'))
+    async def test_repeated_short_replies_in_trimmed_history_are_distinct_from_redelivery(self):
+        self.opt_in()
+        self.intent_reply = lambda _: '{"intent":"directions","destination":"Library"}'
+        for text in ('Yep', 'Again', 'That one'):
+            body = self.body()
+            body['messages'] = [{'role':'user','content':text}]
+            for number in range(3):
+                event = (text, number)
+                await self.send(body, event=event)
+                await self.send(body, event=event)
+            self.assertEqual([q['latest_owner_turn'] for q in self.intent_questions].count(text), 3)
+            self.assertEqual(await self.said(await self.send(body, event=(text,0))), '')
+        self.assertEqual(len(self.taken), 9)
+        self.assertEqual(len({action['id'] for action in self.taken}), 9)
+
+    async def test_each_phone_action_uses_the_event_id_even_when_follow_up_text_repeats(self):
+        from voice_lights import Light
+
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2, timezone='UTC', "
+                               "lights_version=2, reminder_version=2, weather_version=2")
+        self.bridge.db.commit()
+        self.bridge.config['FISH_NAVIGATION_DELIVERY_SECONDS'] = .01
+        requests = [
+            {'intent':'lights','action':'off','requested_action':'off','entities':['light.hall']},
+            {'intent':'reminder','title':'Check the mail','due':None},
+            {'intent':'weather','place':None,'period':'now','question':'forecast'},
+            {'intent':'directions','destination':'Library'},
+        ]
+        with patch.object(self.bridge.lights, 'snapshot', return_value=[Light('light.hall','Hall','Hall','on',())]):
+            for verdict in requests:
+                kind = verdict['intent']
+                self.intent_reply = lambda _, result=verdict: json.dumps(result)
+                body = self.body()
+                body['messages'] = [{'role':'user','content':'That one'}]
+                for ordinal in (1, 2):
+                    event = (kind,ordinal)
+                    await self.send(body,event=event)
+                    await self.send(body,event=event)
+                self.assertEqual([v['intent'] for v in self.queued()][-2:], [kind,kind])
+        self.assertEqual(len(self.intent_questions), 8)
+        groups = self.bridge.db.execute("SELECT count(DISTINCT digest),count(*) FROM fish_navigation").fetchone()
+        self.assertEqual(groups,(8,8))
+
+    async def test_missing_provider_proof_cannot_reuse_an_earlier_action(self):
+        self.opt_in()
+        self.intent_reply = lambda _: '{"intent":"directions","destination":"Library"}'
+        self.bridge.provider_speech.side_effect = None
+        self.bridge.provider_speech.return_value = None
+        reply = await self.said(await self.send())
+        self.assertIn('verify', reply)
+        self.assertEqual(self.intent_questions, [])
+        self.assertEqual(self.taken, [])
 
     async def test_task_handoff_confirmation_is_bound_to_one_finalized_turn(self):
         self.bridge.config.update(VOICE_TASKS_ENABLED=True, VOICE_DIRECT_T3_ENABLED=True)
@@ -725,9 +782,9 @@ class FishCallbackTests(AioHTTPTestCase):
                 self.assertEqual(launches[0]['goal'], 'Send Morgan the corrected agenda')
                 self.assertEqual(await self.said(await self.send(body)), receipt)
                 body['messages'][1]['content'] += ' '
+                self.assertEqual(await self.said(await self.send(body)), receipt)
+                body['messages'] = [owner]
                 self.assertEqual(await self.said(await self.send(body)), '')
-                body['messages'] = [{'role': 'user', 'content': 'Another unobserved older turn'}]
-                self.assertIn('repeat', await self.said(await self.send(body)))
                 self.assertEqual(len(launches), 1)
 
 
@@ -804,10 +861,11 @@ class IncomingFishTests(AioHTTPTestCase):
             result = await self.client.get(endpoint, headers={'Authorization': 'Bearer owner-test'})
             self.assertEqual(result.status, 502)
 
-    async def observe(self, text, digest, history=(), *, register=True):
+    async def observe(self, text, digest, history=(), *, register=True, previous=None):
         history = [*history, {'role': 'user', 'content': text}]
         if register:
-            self.app['fish_trial'].note_owner_turn(self.sid, digest * 64, history)
+            self.app['fish_trial'].note_owner_turn(self.sid, digest * 64, ord(digest), float(ord(digest)),
+                                                 previous * 64 if previous else None)
         return await self.client.post('/v1/fish/observation', headers={'Authorization': 'Bearer callback-test'},
                                       json={'session': self.sid, 'history': history, 'digest': digest * 64})
 
@@ -841,11 +899,11 @@ class IncomingFishTests(AioHTTPTestCase):
         with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}') as model:
             utterance = 'You have my permission to pass that back.'
             history = [{'role': 'user', 'content': owner}, {'role': 'assistant', 'content': readback}]
-            response = await self.observe(utterance, 'b', history)
+            response = await self.observe(utterance, 'b', history, previous='a')
             self.assertEqual(response.status, 200)
             self.assertIn('Delivered', (await response.json())['answer'])
             self.assertIn('pending_decision', model.call_args.args[2])
-            self.assertEqual((await self.observe(utterance, 'b', history)).status, 409)
+            self.assertEqual((await self.observe(utterance, 'b', history, previous='a')).status, 409)
         self.assertEqual(len(delivery.sent), 1)
         self.assertEqual(delivery.sent[0][0], self.thread)
 
@@ -868,14 +926,77 @@ class IncomingFishTests(AioHTTPTestCase):
         with patch('fish_trial.ask_model', return_value='{"intent":"prepare","answer":"Use staging."}'):
             prepared = await self.observe(owner, 'a')
         readback = (await prepared.json())['answer']
-        self.assertEqual((await self.observe('Use staging, pending QA.', 'b')).status, 409)
+        self.assertEqual((await self.observe('Use staging, pending QA.', 'b', previous='a')).status, 200)
         usurped = [{'role': 'user', 'content': 'Use staging, pending QA.'},
                    {'role': 'user', 'content': owner},
                    {'role': 'assistant', 'content': readback}]
         with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}'):
-            response = await self.observe('You can send it.', 'c', usurped)
+            response = await self.observe('You can send it.', 'c', usurped, previous='b')
         self.assertEqual(response.status, 200)
         self.assertNotIn('Delivered', (await response.json())['answer'])
+
+    async def test_reconnect_keeps_the_same_call_proposal_and_deduplicates_confirmation(self):
+        await self.make_call()
+        from aiohttp.test_utils import TestClient
+
+        class Delivery:
+            def __init__(self):
+                self.sent = []
+            async def send(self, thread, message):
+                self.sent.append((thread, message))
+                return {'accepted': True}
+
+        delivery = Delivery()
+        self.app['returns'].delivery = delivery
+        owner = {'role':'user','content':'Publish the preview.'}
+        answer = {'role':'user','content':'Go ahead.'}
+        base = self.app['fish_trial']
+        with tempfile.TemporaryDirectory() as directory:
+            db_file = str(Path(directory)/'fish.db')
+            persisted = sqlite3.connect(db_file)
+            base.db.backup(persisted)
+            base.db.close()
+            base.db = persisted
+            cfg = {**base.config, 'FISH_TRIAL_DB':db_file,
+                   'FISH_OBSERVATION_URL':str(self.server.make_url('/v1/fish/observation'))}
+            body = {'session_id':'fish-incoming','fishaudio_extra_body':{'bridge_session':self.sid}}
+            headers = {'Authorization':'Bearer callback-test'}
+            path = '/v1/chat/completions'
+
+            async def spoken(client, text):
+                response = await client.post(path, headers=headers, json={**body, 'messages':[text]})
+                self.assertEqual(response.status, 200)
+                line = (await response.text()).splitlines()[0]
+                return json.loads(line.removeprefix('data: '))['choices'][0]['delta']['content']
+
+            first = FishTrial(cfg)
+            first.provider_speech = AsyncMock(return_value=FishSpeech('a'*64, 1, 10.0, None, [owner]))
+            with patch('fish_trial.ask_model', return_value='{"intent":"prepare","answer":"Publish the preview."}'):
+                async with TestClient(TestServer(first.callback_app())) as client:
+                    readback = await spoken(client, owner)
+            first.db.close()
+            self.assertIn('Should I send that', readback)
+
+            # The callback process and client connection are new. The provider
+            # session, spoken event IDs, and call proposal are still the same.
+            resumed = FishTrial(cfg)
+            try:
+                async with TestClient(TestServer(resumed.callback_app())) as client:
+                    resumed.provider_speech = first.provider_speech
+                    self.assertEqual(await spoken(client, owner), readback)
+                    self.assertEqual(delivery.sent, [])
+                    resumed.provider_speech = AsyncMock(return_value=FishSpeech(
+                        'b'*64, 2, 20.0, 'a'*64, [owner, {'role':'assistant','content':readback}, answer]))
+                    with patch('fish_trial.ask_model', return_value='{"intent":"confirm"}') as model:
+                        receipt = await spoken(client, answer)
+                        self.assertIn('Delivered', receipt)
+                        self.assertEqual(await spoken(client, answer), receipt)
+                        self.assertEqual(await spoken(client, owner), '')
+                        model.assert_awaited_once()
+                    self.assertEqual(len(delivery.sent), 1)
+                    self.assertEqual(delivery.sent[0][0], self.thread)
+            finally:
+                resumed.db.close()
 
     async def test_partial_capable_session_cannot_even_classify_a_return(self):
         await self.make_call()

@@ -4,11 +4,12 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
+from fish_events import FishSpeech
 from voice_lights import HomeLights, Light, validate_plan
 
 
@@ -195,6 +196,13 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
             speech = 'Could you light up both lamps in the living room?'
             body = {'session_id': 'fish-session', 'fishaudio_extra_body': {'bridge_session': 'bridge'},
                     'messages': [{'role': 'user', 'content': speech}]}
+
+            def provider_speech(_):
+                history = [turn for turn in body['messages'] if not turn['content'].startswith('[Hermes result ')]
+                number = len(history)
+                return FishSpeech(f'{number:064x}', number, float(number), None, history)
+
+            callback.provider_speech = AsyncMock(side_effect=provider_speech)
             ack_path = '/v1/fish/sessions/fish-session/lights/ack'
             results_path = '/v1/fish/sessions/fish-session/results'
             persisted = asyncio.Event()

@@ -4,8 +4,9 @@ The existing device API and native Hermes API remain private. Callback identitie
 are minted locally; provider retries attach to one persisted native execution.
 """
 from datetime import datetime
-import asyncio,hashlib,hmac,json,secrets,sqlite3,time,uuid,re
+import asyncio,hmac,json,secrets,sqlite3,time,uuid,re
 from pathlib import Path
+from fish_events import finalized_speech
 import fish_handoffs
 import voice_actions
 import voice_tasks
@@ -165,6 +166,7 @@ class FishTrial:
     def __init__(self,config):
         self.config=config
         self.lights = HomeLights(config)
+        self.provider_http = None
         path=config.get('FISH_TRIAL_DB',':memory:' if config.get('ATTENTION_DB')==':memory:' else str(Path.home()/'.config/hermes-voice/fish-trial.db'))
         self.db=sqlite3.connect(path)
         if path!=':memory:':Path(path).chmod(0o600)
@@ -181,11 +183,10 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_heard(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
         self.db.executescript('''
 CREATE TABLE IF NOT EXISTS fish_owner_turns (
-    session TEXT, owner_key TEXT, digest TEXT, owner_history TEXT, eligible INTEGER,
-    PRIMARY KEY(session, owner_key));
+    session TEXT, digest TEXT, turn_number INTEGER, finished_at REAL, previous_digest TEXT,
+    PRIMARY KEY(session, digest));
 CREATE TABLE IF NOT EXISTS fish_pending_handoff (
-    session TEXT PRIMARY KEY, owner TEXT, readback TEXT, envelope TEXT, expires REAL);''')
-        self.db.execute('CREATE TABLE IF NOT EXISTS fish_task_turns(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
+    session TEXT PRIMARY KEY, digest TEXT, owner TEXT, readback TEXT, envelope TEXT, expires REAL);''')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_deferred(session TEXT,digest TEXT,nonce TEXT UNIQUE,claimed INTEGER DEFAULT 0,PRIMARY KEY(session,digest))');self.db.commit()
         run_columns={r[1] for r in self.db.execute('PRAGMA table_info(fish_runs)')}
         if 'started' not in run_columns:self.db.execute('ALTER TABLE fish_runs ADD COLUMN started REAL DEFAULT 0')
@@ -309,7 +310,6 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         self.db.execute('DELETE FROM fish_runs WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_owner_turns WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_pending_handoff WHERE expires<?',(now,))
-        self.db.execute('DELETE FROM fish_task_turns WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_navigation WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_navigation_options WHERE session IN (SELECT id FROM fish_sessions WHERE expires<?)',(now-3600,))
         self.db.execute('DELETE FROM fish_navigation_matches WHERE at<?',(now-7*86400,))
@@ -382,34 +382,40 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 if r.status not in (200,204,404,409):raise web.HTTPBadGateway()
         return web.Response(status=204)
 
+    async def provider_speech(self, fish_session):
+        # Fish's custom-LLM request does not identify an utterance. The
+        # authenticated session transcript stores its stable item ID and time
+        # before the callback, even when the callback history is shortened.
+        url = 'https://api.fish.audio/v1/agent/sessions/' + fish_session
+        secret = self.config.get('FISH_API_KEY')
+        if not secret or self.provider_http is None:
+            return None
+        headers = {'Authorization': 'Bearer ' + secret}
+        try:
+            async with self.provider_http.get(url, headers=headers, allow_redirects=False) as response:
+                response.raise_for_status()
+                return finalized_speech(fish_session, await response.json())
+        except (ClientError, asyncio.TimeoutError, ValueError):
+            return None
+
     def current_owner_turn(self, sid, digest):
         return self.db.execute(
             'SELECT 1 FROM fish_sessions WHERE id=? AND ended=0 AND expires>? AND ?='
-            '(SELECT CASE WHEN eligible THEN digest END FROM fish_owner_turns '
-            'WHERE session=? ORDER BY rowid DESC LIMIT 1)', (sid, time.time(), digest, sid)).fetchone() is not None
+            '(SELECT digest FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 1)',
+            (sid, time.time(), digest, sid)).fetchone() is not None
 
-    def note_owner_turn(self, sid, digest, history):
-        # Store fingerprints only. A shortened window may still extend the
-        # most recent owner turns. A rewrite is an anchor, never approval.
-        owner = [hashlib.sha256(turn['content'].strip().encode()).hexdigest()
-                 for turn in history if turn['role'] == 'user']
-        owner_history = json.dumps(owner)
-        key = hashlib.sha256(owner_history.encode()).hexdigest()
+    def note_owner_turn(self, sid, digest, number, finished_at, previous_digest=None):
+        # A stale snapshot cannot move the cursor backward. A duplicate may
+        # retrieve its current reply, but never creates another effect.
         with self.db:
-            known = self.db.execute('SELECT digest,eligible FROM fish_owner_turns WHERE session=? AND owner_key=?',
-                                    (sid, key)).fetchone()
-            if known:
-                return bool(known[1] and known[0] == digest)
-            last = self.db.execute('SELECT owner_history FROM fish_owner_turns WHERE session=? '
-                                   'ORDER BY rowid DESC LIMIT 1', (sid,)).fetchone()
-            previous = json.loads(last[0]) if last else []
-            eligible = not previous or any(previous[-count:] == owner[:count]
-                                           for count in range(1, min(len(previous)+1, len(owner))))
-            self.db.execute('INSERT INTO fish_owner_turns VALUES(?,?,?,?,?)',
-                            (sid, key, digest, owner_history, int(eligible)))
-            if not eligible:
-                self.db.execute('DELETE FROM fish_pending_handoff WHERE session=?', (sid,))
-        return eligible
+            self.db.execute(
+                'INSERT OR IGNORE INTO fish_owner_turns SELECT :sid,:digest,:number,:finished,:previous '
+                'WHERE EXISTS (SELECT 1 FROM fish_sessions WHERE id=:sid AND ended=0 AND expires>:now) '
+                'AND NOT EXISTS (SELECT 1 FROM fish_owner_turns WHERE session=:sid AND '
+                '(turn_number,finished_at)>=( :number,:finished))',
+                {'sid': sid, 'digest': digest, 'number': number, 'finished': finished_at,
+                 'previous': previous_digest, 'now': time.time()})
+        return self.current_owner_turn(sid, digest)
 
     async def observation(self, request):
         from returns import DecisionError
@@ -446,10 +452,11 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         except DecisionError:
             proposal, owner, proposal_turn = None, '', None
             bridge = None
-        turns = self.db.execute('SELECT rowid FROM fish_owner_turns WHERE session=? ORDER BY rowid DESC LIMIT 2',
-                                (sid,)).fetchall()
-        current_turn = turns[0][0]
-        prior_turn = turns[1][0] if len(turns) == 2 else None
+        current_turn, prior_turn = self.db.execute(
+            'SELECT current.rowid,previous.rowid FROM fish_owner_turns current '
+            'LEFT JOIN fish_owner_turns previous ON previous.session=current.session '
+            'AND previous.digest=current.previous_digest WHERE current.session=? AND current.digest=?',
+            (sid,digest)).fetchone()
         pending = proposal if proposal and proposal_turn == prior_turn and fish_handoffs.readback_seen(
             history, owner, self.decision_readback(proposal)) else None
         question = fish_handoffs.question(fish_handoffs.RETURN_PROMPT, {
@@ -770,9 +777,10 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         return bool(self.config.get('VOICE_TASKS_ENABLED') is True and session and
                     session[0].startswith('fish-voice-') and session[1])
 
-    def pending_handoff(self, sid, history):
-        row = self.db.execute('SELECT owner,readback,envelope FROM fish_pending_handoff '
-                              'WHERE session=? AND expires>?', (sid, time.time())).fetchone()
+    def pending_handoff(self, sid, digest, history):
+        row = self.db.execute('SELECT p.owner,p.readback,p.envelope FROM fish_pending_handoff p '
+                              'JOIN fish_owner_turns t ON p.session=t.session AND p.digest=t.previous_digest '
+                              'WHERE t.session=? AND t.digest=? AND p.expires>?', (sid, digest, time.time())).fetchone()
         if row and fish_handoffs.readback_seen(history, row[0], row[1]):
             return json.loads(row[2])
         return None
@@ -803,8 +811,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             if intent.get('title'):
                 where += f" as {intent['title']}"
             readback = f"{intent['goal'].rstrip('.!?')}. Should I send that to {where}?"
-            self.db.execute('INSERT INTO fish_pending_handoff VALUES(?,?,?,?,?)',
-                            (sid, owner, readback, json.dumps(envelope), time.time()+120))
+            self.db.execute('INSERT INTO fish_pending_handoff VALUES(?,?,?,?,?,?)',
+                            (sid, key, owner, readback, json.dumps(envelope), time.time()+120))
             return {'intent': 'handoff_reply', 'text': readback}
 
     async def classify_navigation(self, sid, digest, history, arrived, weather_enabled=False, reminder_enabled=False, lights_enabled=False, contextual=False):
@@ -818,7 +826,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             prompt += '\n'+WEATHER_INTENT_PROMPT
         context = {'conversation':earlier,'pending_options':options,'latest_owner_turn':history[-1]['content']}
         handoffs = self.handoffs_enabled(sid)
-        pending_task = self.pending_handoff(sid, history) if handoffs else None
+        pending_task = self.pending_handoff(sid, digest, history) if handoffs else None
         project_options = {}
         project_names = {}
         if handoffs:
@@ -1030,12 +1038,14 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if not row or row[2]<time.time() or row[3] or row[1]!=body.get('session_id'):raise web.HTTPForbidden()
         # Reject invented/model-selected sessions and destinations. System prompts,
         # tool definitions and provider model names never alter native privileges.
-        messages=body.get('messages',[])
-        history=[{'role':m.get('role'),'content':m.get('content')} for m in messages if m.get('role') in ('user','assistant')]
-        if (not history or history[-1]['role'] != 'user' or
-                any(not isinstance(m['content'], str) for m in history if m['role'] == 'user')):
+        messages = body.get('messages')
+        if not isinstance(messages, list):
             raise web.HTTPBadRequest()
-        text=history[-1]['content'].strip()
+        latest = next((m for m in reversed(messages) if isinstance(m, dict) and
+                       m.get('role') in ('user', 'assistant')), {})
+        if latest.get('role') != 'user' or not isinstance(latest.get('content'), str):
+            raise web.HTTPBadRequest()
+        text = latest['content'].strip()
         if not text or len(text)>12000:raise web.HTTPBadRequest()
         if text.startswith('[Hermes result '):
             match=re.fullmatch(r'\[Hermes result ([A-Za-z0-9_-]{32})\]',text)
@@ -1048,18 +1058,22 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             # Hermes turn, and can never satisfy decision confirmation.
             self.db.execute('UPDATE fish_deferred SET claimed=1 WHERE session=? AND nonce=?',(sid,match[1]));self.db.commit()
             return await self.speak(request,result[0])
-        # Retrieval markers are transport controls, not conversation history.
-        history=[m for m in history if not (m['role']=='user' and isinstance(m['content'],str) and m['content'].startswith('[Hermes result '))]
-        digest=hashlib.sha256(json.dumps(history,sort_keys=True).encode()).hexdigest();key=(sid,digest)
+        started = time.monotonic()
+        speech = await self.provider_speech(row[1])
+        if speech is None:
+            return await self.speak(request, 'I couldn’t verify the last spoken turn. Please try again.')
+        # A delayed callback for a different turn has nothing to say.
+        # Its wording is only a cross-check. Identity comes from Fish.
+        if speech.history[-1]['content'] != text:
+            return await self.speak(request, '')
+        digest = speech.key
+        key = (sid, digest)
+        if not self.note_owner_turn(sid, digest, speech.number, speech.finished_at, speech.previous_key):
+            return await self.speak(request, '')
+        history = speech.history
         navigation, call, weather, reminder, lights = self.db.execute(
             'SELECT navigation_version,call_id,weather_version,reminder_version,lights_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
-        started = time.monotonic()
         intent = {'intent': 'none'}
-        if row[0].startswith('fish-voice-') and not self.note_owner_turn(sid, digest, history):
-            anchor = self.db.execute('SELECT digest,eligible FROM fish_owner_turns WHERE session=? '
-                                     'ORDER BY rowid DESC LIMIT 1', (sid,)).fetchone()
-            reply = 'Could you repeat that last part?' if anchor == (digest, 0) else ''
-            return await self.speak(request, reply)
         if (navigation in (1, 2) or self.handoffs_enabled(sid)) and not call:
             # The contextual app matches every action against its exact latest
             # finalized owner turn before sending an authenticated claim.
@@ -1170,16 +1184,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 else:
                     if (guard_task_speech and
                             self.config.get('FISH_COMPOSE_TASKS_ENABLED', True) is True):
-                        # Changes to assistant captions or holding lines cannot
-                        # give this same owner turn another assignment proof.
-                        owner_turns = [m['content'] for m in reference if m['role'] == 'user'] + [text]
-                        trigger = hashlib.sha256(json.dumps(owner_turns).encode()).hexdigest()
-                        inserted = self.db.execute('INSERT OR IGNORE INTO fish_task_turns VALUES (?,?)',
-                                                   (key[0], trigger)).rowcount
-                        self.db.commit()
-                        if inserted:
-                            text, request_id = await asyncio.to_thread(
-                                voice_tasks.record_composed, self.config, native, text, reference)
+                        text, request_id = await asyncio.to_thread(
+                            voice_tasks.record_composed, self.config, native, text, reference)
                     elif guard_task_speech:
                         text, request_id = await asyncio.to_thread(
                             voice_tasks.record_with_id, self.config, native, text)
@@ -1247,8 +1253,17 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             active_tools.clear()
             async with run['changed']:run['done']=True;run['changed'].notify_all()
 
+    async def provider_connection(self, _app):
+        async with ClientSession(timeout=ClientTimeout(total=2)) as http:
+            self.provider_http = http
+            try:
+                yield
+            finally:
+                self.provider_http = None
+
     def callback_app(self):
         app=web.Application(client_max_size=256*1024)
+        app.cleanup_ctx.append(self.provider_connection)
         app.router.add_post('/v1/chat/completions',self.callback)
         return app
 
