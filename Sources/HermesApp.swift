@@ -5,7 +5,7 @@ import Security
 @main struct HermesApp: App {
     @UIApplicationDelegateAdaptor(HermesAppDelegate.self) private var appDelegate
     @StateObject private var session = SharedRuntime.session
-    var body: some Scene { WindowGroup { HomeView().environmentObject(session).onOpenURL { url in Task { if url.scheme=="hermesvoice" && url.host=="conversation" { NotificationCenter.default.post(name:.hermesRevealSession,object:nil) } else { await session.pair(url) } } }.preferredColorScheme(.dark) } }
+    var body: some Scene { AppWindow { HomeView().environmentObject(session).onOpenURL { url in Task { if url.scheme=="hermesvoice" && url.host=="conversation" { NotificationCenter.default.post(name:.hermesRevealSession,object:nil) } else { await session.pair(url) } } }.preferredColorScheme(.dark) } }
 }
 
 enum VoiceState: String, CaseIterable { case ready = "Ready", connecting = "Connecting", listening = "Listening", thinking = "Thinking", speaking = "Speaking", paused = "Paused", failed = "Unavailable"
