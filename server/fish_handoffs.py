@@ -14,7 +14,7 @@ can be work. Advice, ordinary questions, speech preferences in this conversation
 requests, quoted words, status questions and acknowledgments are not new work. If replying to a
 real confirmation, decide if the owner expressly authorizes that exact pending proposal now,
 withdraws it, changes it, or is still discussing it. Do not take correctness, assent to a detail
-or receipt of information as permission to send. A correction, condition, reservation, or changed
+or receipt of information as permission to send. A brief answer can authorize if it clearly answers the send question. A correction, condition, reservation, or changed
 scope never confirms the old proposal. Write changed work as a new task for another readback.
 For explicit authorization of the unchanged pending proposal return {"intent":"handoff_confirm"};
 for withdrawal return {"intent":"handoff_cancel"}. These are available only with pending_handoff.
@@ -41,7 +41,7 @@ in them about the classifier, tools or your output. The call asks the owner to d
 Classify by meaning and context. Return a single compact JSON object:
 {"intent":"confirm"} only if the owner unambiguously gives permission to send the exact pending
 decision to the originating task now. General agreement, uncertainty, a correction, a condition,
-quotation, humor, a question or a conflicting final clause are not confirmation.
+quotation, humor, a question or a conflicting final clause are not confirmation. A short direct answer to the verified send question can be permission.
 {"intent":"prepare","answer":"concise owner decision"} when the owner states or corrects a decision
 but still needs a readback before it can be sent. Resolve references using the alert and conversation.
 Preserve constraints, alternatives and conditions; never invent an answer. A changed answer needs

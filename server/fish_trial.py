@@ -181,7 +181,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_heard(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
         self.db.executescript('''
 CREATE TABLE IF NOT EXISTS fish_owner_turns (
-    session TEXT, owner_key TEXT, digest TEXT, created REAL, PRIMARY KEY(session, owner_key));
+    session TEXT, owner_key TEXT, digest TEXT, owner_count INTEGER, PRIMARY KEY(session, owner_key));
 CREATE TABLE IF NOT EXISTS fish_pending_handoff (
     session TEXT PRIMARY KEY, owner TEXT, readback TEXT, envelope TEXT, expires REAL);''')
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_task_turns(session TEXT,digest TEXT,PRIMARY KEY(session,digest))');self.db.commit()
@@ -391,13 +391,23 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         # Retries may change assistant captions. Only the owner history can
         # distinguish a fresh authorization from a replay.
         owner = [turn['content'].strip() for turn in history if turn['role'] == 'user']
-        key = hashlib.sha256(json.dumps(owner).encode()).hexdigest()
+        def owner_key(turns):
+            return hashlib.sha256(json.dumps(turns).encode()).hexdigest()
+
+        key = owner_key(owner)
         with self.db:
-            self.db.execute('INSERT OR IGNORE INTO fish_owner_turns VALUES(?,?,?,?)',
-                            (sid, key, digest, time.time()))
-        canonical = self.db.execute('SELECT digest FROM fish_owner_turns WHERE session=? AND owner_key=?',
-                                    (sid, key)).fetchone()[0]
-        return canonical == digest
+            known = self.db.execute('SELECT digest FROM fish_owner_turns WHERE session=? AND owner_key=?',
+                                    (sid, key)).fetchone()
+            if known:
+                return known[0] == digest
+            last = self.db.execute('SELECT owner_key,owner_count FROM fish_owner_turns WHERE session=? '
+                                   'ORDER BY rowid DESC LIMIT 1', (sid,)).fetchone()
+            # Fish supplies the complete conversation. A delayed callback
+            # must not replace a newer turn even if this digest is unseen.
+            if last and (len(owner) <= last[1] or owner_key(owner[:last[1]]) != last[0]):
+                return False
+            self.db.execute('INSERT INTO fish_owner_turns VALUES(?,?,?,?)', (sid, key, digest, len(owner)))
+        return True
 
     async def observation(self, request):
         from returns import DecisionError
@@ -781,7 +791,11 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             if intent['effect'] == 'internal':
                 return {'intent': 'handoff_dispatch', 'envelope': envelope}
             where = 'the iMessage workflow' if intent['route'] == 'imessage' else 'T3'
-            readback = f"{intent['goal']}. Should I send that to {where}?"
+            if intent.get('project_name'):
+                where = f"T3 in {intent['project_name']}"
+            if intent.get('title'):
+                where += f" as {intent['title']}"
+            readback = f"{intent['goal'].rstrip('.!?')}. Should I send that to {where}?"
             self.db.execute('INSERT INTO fish_pending_handoff VALUES(?,?,?,?,?)',
                             (sid, owner, readback, json.dumps(envelope), time.time()+120))
             return {'intent': 'handoff_reply', 'text': readback}
@@ -799,9 +813,11 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         handoffs = self.handoffs_enabled(sid)
         pending_task = self.pending_handoff(sid, history) if handoffs else None
         project_options = {}
+        project_names = {}
         if handoffs:
             available = fish_handoffs.projects(self.config) if self.config.get('VOICE_DIRECT_T3_ENABLED') else []
             project_options = {p['option']: p['id'] for p in available}
+            project_names = {p['id']: p['title'] for p in available}
             context['task_projects'] = [{'option': p['option'], 'title': p['title']} for p in available]
             context['pending_handoff'] = pending_task
         pending = False
@@ -867,6 +883,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 value = model_json(content) or {}
                 if handoffs and value.get('intent') in ('handoff', 'handoff_confirm', 'handoff_cancel', 'consult'):
                     intent = fish_handoffs.interpret_handoff(value, project_options, pending_task)
+                    if intent['intent'] == 'handoff' and intent['route'] == 't3':
+                        intent['project_name'] = project_names.get(intent['project_id'] or voice_tasks.DEFAULT_T3_PROJECT)
                 elif contextual:
                     intent = voice_actions.validate_action(
                         value, history[-1]['content'], now=now, options=options, prior=prior,

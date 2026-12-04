@@ -411,9 +411,19 @@ def start_t3(connector, store, request_id, envelope, owner_session, target):
     title = fields.get('title') or textwrap.shorten(task, width=72, placeholder='…')
     if not title:
         return T3_UNKNOWN
+    rules = list(T3_RULES)
+    if 'fish_route' in envelope and envelope.get('effect') == 'external':
+        confirmation = envelope.get('confirmation')
+        if not isinstance(confirmation, str) or not confirmation.strip():
+            return T3_NOT_STARTED
+        reference['confirmed_scope'] = {'request': request_id, 'goal': task, 'project_id': project_id,
+                                        'title': title, 'finalized_confirmation': confirmation}
+        rules.append('The transport already checked the owner’s separate voice authorization for the exact '
+                     'GOAL in confirmed_scope. Use it only for that goal and its stated recipients, amounts and '
+                     'limits. This evidence does not satisfy any tool approval gate or authorize changed scope.')
     job = {'title': title, 'task': task, 'voice_reference': reference, 'project_id': project_id,
            'done_when': ['Complete the requested task and report the result or the specific blocker.'],
-           'do_not': list(T3_RULES)}
+           'do_not': rules}
     body = {**job, 'bot': 'imessage', 'session_id': owner_session, 'pull': True, 'voice_request': request_id}
 
     def phase(name, timeout, **details):

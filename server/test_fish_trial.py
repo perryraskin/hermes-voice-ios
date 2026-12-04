@@ -711,7 +711,10 @@ class FishCallbackTests(AioHTTPTestCase):
                 self.assertEqual(await self.said(await self.send(body)), receipt)
                 body['messages'][1]['content'] += ' '
                 self.assertEqual(await self.said(await self.send(body)), '')
+                body['messages'] = [{'role': 'user', 'content': 'Another unobserved older turn'}]
+                self.assertEqual(await self.said(await self.send(body)), '')
                 self.assertEqual(len(launches), 1)
+
 
 class IncomingFishTests(AioHTTPTestCase):
     async def get_application(self):

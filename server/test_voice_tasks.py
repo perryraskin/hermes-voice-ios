@@ -201,6 +201,28 @@ class VoiceTasksTests(unittest.TestCase):
         self.assertEqual(connector._broker.call_args.args[1]['voice_card'], 't_111')
         self.assertEqual(self.store.latest_t3(), ('worker-one', task, 'Agentcal'))
 
+    def test_fish_approval_carries_exact_scope_to_t3_and_keeps_tool_gates(self):
+        connector = Mock()
+        connector._broker.side_effect = [
+            json.dumps([{'id': 'work', 'title': 'Work'}]),
+            json.dumps({'status': 'prepared', 'thread': 'voice-worker', 'link': 'https://example.invalid/thread'}),
+            json.dumps({'status': 'started', 'thread': 'voice-worker', 'card': 't_approve'}),
+        ]
+        connector._record.return_value = 't_approve'
+        goal = 'Send Morgan the updated agenda.'
+        approval = 'You can send that exact agenda.'
+        envelope = {'fish_route': 't3', 'effect': 'external', 'project_id': 'work',
+                    'goal': goal, 'title': 'Send agenda', 'confirmation': approval,
+                    'finalized_owner_transcript': 'Get Morgan the updated agenda.', 'conversation_reference': []}
+        self.assertEqual(voice_tasks.start_t3(connector, self.store, 'approved', envelope,
+                                             'owner', {})['status'], 't3_started')
+        launch = connector._broker.call_args_list[1].args[1]
+        self.assertEqual(launch['voice_reference']['confirmed_scope'], {
+            'request': 'approved', 'goal': goal, 'project_id': 'work',
+            'title': 'Send agenda', 'finalized_confirmation': approval,
+        })
+        self.assertIn('does not satisfy any tool approval gate', launch['do_not'][-1])
+
     def test_unconfirmed_launch_does_not_create_receipt_or_board_entry(self):
         connector = Mock()
         connector._broker.side_effect = ['[]', 'connector broker unreachable']
