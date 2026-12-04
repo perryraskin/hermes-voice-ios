@@ -57,6 +57,16 @@ final class VoiceWeatherTests: XCTestCase {
         XCTAssertTrue(results.weather.isEmpty)
     }
 
+    func testContextualWeatherKeepsBothPlacesAndDoesNotDecodeAQuestionTemplate() throws {
+        let json = """
+        {"id":"owner","owner_turn":"What about the gusts there after book club?",
+         "places":["Lisbon, Portugal",null],"question":"Compare gusts after noon five days from now"}
+        """
+        let verdict = try JSONDecoder().decode(WeatherVerdict.self, from: Data(json.utf8))
+        XCTAssertEqual(verdict.places, ["Lisbon, Portugal", nil])
+        XCTAssertNil(verdict.intent)
+    }
+
     @MainActor func testWeekendRequestsAllHoursAndReportsUnspecifiedPrecipitation() async throws {
         let now = date("2026-12-02T12:00:00Z") // Wednesday in New York.
         let saturday = date("2026-12-05T05:00:00Z")
@@ -162,7 +172,7 @@ final class VoiceWeatherTests: XCTestCase {
         let entitlementAnswer = try await deniedWeather.answer(intent)
         let outageAnswer = try await outage.answer(intent)
         XCTAssertEqual(locationAnswer, "For weather here, open Hermes settings on iPhone and allow location, or tell me a city.")
-        XCTAssertEqual(entitlementAnswer, "This Hermes build needs WeatherKit enabled in Apple Developer and a newly signed update.")
+        XCTAssertEqual(entitlementAnswer, "Apple Weather didn't authorize this build.")
         XCTAssertEqual(outageAnswer, VoiceWeather.unavailable)
     }
 }

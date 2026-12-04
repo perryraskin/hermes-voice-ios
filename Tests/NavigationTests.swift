@@ -28,7 +28,7 @@ final class NavigationTests: XCTestCase {
                 XCTFail("A successful named handoff should finish routing")
                 return false
             })
-        }, say: { _ in XCTFail("The directions request failed") })
+        }, say: { text in XCTAssertEqual(text, "Opened driving directions to \(name).") })
 
         nav.receive(.directions("FedEx Office"), id: "carplay")
         await fulfillment(of: [dispatched], timeout: 2)
@@ -241,28 +241,27 @@ final class NavigationTests: XCTestCase {
             FishVoiceTransport.takesNavigation(closed: closed, silenced: silenced, prompting: prompting, version: version, handled: handled)
         }
         XCTAssertTrue(takes())
+        XCTAssertTrue(takes(version: 2))
+        XCTAssertFalse(takes(version: 0))
         XCTAssertFalse(takes(closed: true))
         XCTAssertFalse(takes(silenced: true))
         XCTAssertFalse(takes(prompting: true))
         XCTAssertFalse(takes(version: nil))
         XCTAssertFalse(takes(handled: true))
     }
-    @MainActor func testWithoutHostJudgementOnlyAnIdenticalNameStarts() async {
+    @MainActor func testUnavailableHostJudgementDoesNotOpenEvenAnIdenticalName() async {
         struct Offline: Error {}
-        let opened = expectation(description: "identical name opened")
-        let exact = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
-            [Self.place("Other Place", 40.805), Self.place("The Library", 40.9), Self.place("Library", 40.81)]
-        }, match: { _, _ in throw Offline() }, open: { directions in
-            XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.81); opened.fulfill(); return true
-        }, say: { _ in XCTFail("An identical name needs no prompt") })
-        exact.receive(.directions("library"), id: "a")
-        await fulfillment(of: [opened], timeout: 2)
-        let refused = expectation(description: "a different name was not started")
-        let loose = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
-            [Self.place("Unrelated Hospital", 40.81)]
-        }, match: { _, _ in throw Offline() }, open: { _ in XCTFail("Unconfirmed place opened"); return true },
-        say: { _ in refused.fulfill() })
-        loose.receive(.directions("Kessler Rehab Center"), id: "a")
+        let refused = expectation(description: "model matching unavailable")
+        let nav = VoiceNavigation(location: { CLLocation(latitude: 40.8, longitude: -74.2) }, search: { _, _ in
+            [Self.place("Library", 40.81)]
+        }, match: { _, _ in throw Offline() }, open: { _ in
+            XCTFail("An unverified place must not open")
+            return false
+        }, say: { text in
+            XCTAssertTrue(text.contains("couldn't check"))
+            refused.fulfill()
+        })
+        nav.receive(.directions("Library"), id: "a")
         await fulfillment(of: [refused], timeout: 2)
     }
     @MainActor func testProductionRouterWaitsForAudioBarriersBeforeMaps() async {
@@ -270,11 +269,16 @@ final class NavigationTests: XCTestCase {
         var release: CheckedContinuation<Void, Never>?
         let barrier = expectation(description: "Provider close is awaited")
         let opened = expectation(description: "Maps opened after provider closed")
+        let receipt = expectation(description: "Spoken directions receipt")
         let nav = VoiceNavigation(location: {
             events.append("location"); return CLLocation(latitude:40.8, longitude:-74.2)
         }, search: { _,_ in [Self.place("Library",40.81)] }, match: { _,_ in .matches([0]) }, open: { _ in
             events.append("maps"); opened.fulfill(); return true
-        }, say: { _ in XCTFail("Success must not enqueue speech") })
+        }, say: { text in
+            XCTAssertEqual(text, "Opened driving directions to Library.")
+            events.append("receipt")
+            receipt.fulfill()
+        })
         nav.prepare = { events.append("silence"); return true }
         nav.finish = {
             events.append("closing")
@@ -285,8 +289,8 @@ final class NavigationTests: XCTestCase {
         await fulfillment(of:[barrier],timeout:2)
         XCTAssertEqual(events,["silence","location","closing"])
         release?.resume()
-        await fulfillment(of:[opened],timeout:2)
-        XCTAssertEqual(events,["silence","location","closing","closed","maps"])
+        await fulfillment(of:[opened, receipt],timeout:2)
+        XCTAssertEqual(events,["silence","location","closing","closed","maps","receipt"])
     }
     @MainActor func testResetWhileClosingPreventsMaps() async {
         var release: CheckedContinuation<Void,Never>?
@@ -388,8 +392,10 @@ final class NavigationTests: XCTestCase {
             open: { directions in
                 XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.82)
                 opens += 1; opened.fulfill(); return true
-            }, say: { _ in
-                await withCheckedContinuation { completion = $0; speaking.fulfill() }
+            }, say: { text in
+                if text.hasPrefix("Which place") {
+                    await withCheckedContinuation { completion = $0; speaking.fulfill() }
+                }
             })
         nav.receive(.directions("Library"), id: "a")
         await fulfillment(of: [speaking], timeout: 2)
@@ -446,7 +452,10 @@ final class NavigationTests: XCTestCase {
         }, match: { _, _ in .ask([0, 1]) }, open: { directions in
             XCTAssertEqual(directions.destination.location.coordinate.latitude, 40.82)
             opened += 1; dispatched.fulfill(); return true
-        }, say: { prompts.append($0); choice.fulfill() })
+        }, say: { text in
+            prompts.append(text)
+            if text.hasPrefix("Which place") { choice.fulfill() }
+        })
         XCTAssertTrue(nav.receive(.directions("Kessler"), id: "a"))
         await fulfillment(of: [choice], timeout: 2)
         XCTAssertEqual(opened, 0)

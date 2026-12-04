@@ -6,6 +6,7 @@ from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase,TestServer
 from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_UNDELIVERED, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
+import voice_actions
 class FishCallbackTests(AioHTTPTestCase):
     async def get_application(self):
         self.executions=0
@@ -13,6 +14,7 @@ class FishCallbackTests(AioHTTPTestCase):
         self.intent_reply = lambda asked: '{"intent":"none"}'
         self.native_handler = None
         self.reply_safe = False
+        self.light_approved = False
         async def native(request):
             body = await request.json()
             sid = request.headers['X-Hermes-Session-Id']
@@ -20,14 +22,20 @@ class FishCallbackTests(AioHTTPTestCase):
                 self.assertEqual(body['tools'], [])
                 self.assertFalse(body['stream'])
                 question = body['messages'][0]['content']
-                if question.startswith(NAVIGATION_INTENT):
-                    asked = json.loads(question[len(NAVIGATION_INTENT):])
+                if question.startswith((NAVIGATION_INTENT, voice_actions.ROUTE_PROMPT)):
+                    asked = json.loads(question.rsplit('\n\n', 1)[-1])
                     self.intent_questions.append(asked)
                     reply = self.intent_reply(asked)
                     if asyncio.iscoroutine(reply):
                         reply = await reply
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': reply}}]})
+                if question.startswith(voice_actions.LIGHT_REVIEW_PROMPT):
+                    return web.json_response({'choices':[{'finish_reason':'stop','message':{
+                        'content':json.dumps({'approved':self.light_approved})}}]})
+                if question.startswith(voice_actions.RECOVERY_PROMPT):
+                    return web.json_response({'choices': [{'finish_reason': 'stop',
+                        'message': {'content': 'Hello from the read-only fallback.'}}]})
                 return web.json_response({'choices': [{'finish_reason': 'stop',
                     'message': {'content': 'SAFE' if self.reply_safe else 'BLOCK'}}]})
             self.executions+=1
@@ -90,6 +98,42 @@ class FishCallbackTests(AioHTTPTestCase):
         self.assertEqual(len(self.queued()), len(wordings))
         # The phone received each verdict exactly once, retries included.
         self.assertEqual([t['destination'] for t in self.taken], ['spoken place %d' % n for n in range(1, 5)])
+
+    async def test_contextual_clarification_uses_conversation_and_never_calls_general_tools(self):
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2,timezone='UTC',reminder_version=2")
+        self.bridge.db.commit()
+        def answer(asked):
+            self.assertEqual(asked['conversation'][0]['content'], 'Could you put that on?')
+            self.assertEqual(asked['timezone'], 'UTC')
+            return '{"intent":"clarify","question":"Which light did you mean?"}'
+        self.intent_reply = answer
+        body = self.body()
+        body['messages'] = [{'role':'user','content':'Could you put that on?'},
+                            {'role':'assistant','content':'Which thing?'},
+                            {'role':'user','content':'The light over there'}]
+        self.assertEqual(await self.said(await self.send(body)), 'Which light did you mean?')
+        self.assertFalse(self.bridge.offered_navigation('registered'))
+        self.assertEqual(self.executions, 0)
+
+    async def test_contextual_light_write_requires_independent_agreement(self):
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2,timezone='UTC',lights_version=2")
+        self.bridge.db.commit()
+        self.intent_reply = lambda _: '{"intent":"lights","action":"off","entities":["light.bars"]}'
+        body = self.body()
+        body['messages'] = [{'role':'user','content':'Use the table lights only'}]
+        from voice_lights import Light
+        with patch.object(self.bridge.lights, 'snapshot', return_value=[Light('light.bars','Bars','Lounge','on',())]):
+            self.assertIn("couldn't verify", await self.said(await self.send(body)))
+        self.assertIsNone(self.bridge.offered_phone_verdict('registered'))
+        self.assertEqual(self.executions, 0)
+
+    async def test_contextual_model_failure_does_not_route_to_general_tools(self):
+        self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2,timezone='UTC'")
+        self.bridge.db.commit()
+        self.intent_reply = lambda _: 'unparseable model answer'
+        self.assertIn("read-only fallback", await self.said(await self.send()))
+        self.assertFalse(self.bridge.offered_navigation('registered'))
+        self.assertEqual(self.executions, 0)
 
     async def test_undelivered_directions_are_reported_not_dropped(self):
         self.opt_in(phone=False)
@@ -735,6 +779,84 @@ class IncomingFishTests(AioHTTPTestCase):
         self.app['attention'].store.update(self.call,'ended')
         self.assertEqual((await self.observe('Yes','b')).status,410)
         r=await self.client.post('/v1/fish/sessions',headers={'Authorization':'Bearer owner-test'},json={'call_id':self.call});self.assertEqual(r.status,410)
+
+    async def test_contextual_map_candidates_must_belong_to_the_current_claim(self):
+        db = await self.start_navigation_session()
+        db.execute("UPDATE fish_sessions SET navigation_version=2, timezone='UTC'")
+        digest = 'b' * 64
+        now = time.time()
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)",
+                   ('nav', digest, json.dumps({'intent':'directions','destination':'Oak Avenue library'}),
+                    now, 'delivered', now + 30))
+        db.commit()
+        owner = {'Authorization':'Bearer owner-test'}
+        path = '/v1/fish/sessions/fish-nav/navigation/match'
+        data = {'id':digest,'query':'Oak Avenue library',
+                'candidates':[{'name':'Public Library','town':'Hillview','miles':2}]}
+        with patch('fish_trial.ask_model', return_value='{"matches":[1]}') as model:
+            for changes in ({'id':'a'*64}, {'query':'Different Place'}):
+                response = await self.client.post(path, headers=owner, json=data | changes)
+                self.assertEqual(response.status, 409)
+            model.assert_not_awaited()
+            response = await self.client.post(path, headers=owner, json=data)
+            self.assertEqual(await response.json(), {'matches':[1]})
+            model.assert_awaited_once()
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)", ('nav','c'*64,None,now+1,'pending',0))
+        db.commit()
+        response = await self.client.post(path, headers=owner, json=data)
+        self.assertEqual(response.status, 409)
+
+    async def test_contextual_weather_readings_require_claim_and_current_turn(self):
+        db = await self.start_navigation_session()
+        db.execute("UPDATE fish_sessions SET navigation_version=2, weather_version=2, timezone='UTC'")
+        digest = 'b' * 64
+        now = time.time()
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)",
+                   ('nav', digest, json.dumps({'intent':'weather','question':'Will it freeze on Sunday morning?'}),
+                    now, 'waiting', now + 30))
+        db.commit()
+        owner = {'Authorization':'Bearer owner-test'}
+        path = '/v1/fish/sessions/fish-nav/weather'
+        readings = [{'place': 'nearby', 'hourly': [['2026-12-06T08:00:00+00:00', 28]]}]
+        result = await self.client.post(path, headers=owner, json={'id':digest,'readings':readings})
+        self.assertEqual(result.status, 409)
+        self.assertEqual((await self.client.post(path, headers=owner, json={'id':digest})).status, 204)
+        async def interpret(http, config, prompt, timeout):
+            self.assertIn('Will it freeze on Sunday morning?', prompt)
+            self.assertIn('2026-12-06T08:00:00+00:00', prompt)
+            return "Yes, it's forecast to be 28 degrees at eight."
+        with patch('fish_trial.ask_model', side_effect=interpret) as model:
+            for _ in range(2):
+                result = await self.client.post(path, headers=owner, json={'id':digest,'readings':readings})
+                self.assertEqual(result.status, 204)
+            self.assertEqual(model.await_count, 1)
+        self.assertEqual(db.execute("SELECT response FROM fish_runs WHERE digest=?", (digest,)).fetchone()[0],
+                         "Yes, it's forecast to be 28 degrees at eight.")
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)", ('nav','c'*64,None,now+1,'pending',0))
+        db.commit()
+        result = await self.client.post(path, headers=owner, json={'id':digest,'readings':readings})
+        self.assertEqual(result.status, 409)
+
+    async def test_contextual_reminder_claim_is_one_time_and_save_receipt_is_verified(self):
+        db = await self.start_navigation_session()
+        db.execute("UPDATE fish_sessions SET navigation_version=2, reminder_version=2, timezone='UTC'")
+        digest = 'b' * 64
+        now = time.time()
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)",
+                   ('nav', digest, json.dumps({'intent':'reminder','title':'Pay rent','due':None}),
+                    now, 'waiting', now + 30))
+        db.commit()
+        owner = {'Authorization':'Bearer owner-test'}
+        path = '/v1/fish/sessions/fish-nav/reminders'
+        result = await self.client.post(path, headers=owner, json={'id':digest,'answer':'Saved','saved':True})
+        self.assertEqual(result.status, 409)
+        for code in (204, 409):
+            result = await self.client.post(path, headers=owner, json={'id':digest})
+            self.assertEqual(result.status, code)
+        result = await self.client.post(path, headers=owner, json={'id':digest,'answer':'Saved','saved':True})
+        self.assertEqual(result.status, 204)
+        self.assertEqual(db.execute("SELECT json_extract(intent,'$.saved') FROM fish_navigation WHERE digest=?",
+                                    (digest,)).fetchone()[0], 1)
 
     async def start_navigation_session(self):
         db=self.app['fish_trial'].db

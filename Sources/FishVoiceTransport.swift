@@ -74,8 +74,11 @@ struct FishLightDelivery {
         body["call_id"] = session?.attentionCallID
         if session?.attentionCallID == nil {
             body["navigation_version"] = "1"
+            body["contextual_actions"] = "2"
+            body["timezone"] = TimeZone.autoupdatingCurrent.identifier
             body["weather_version"] = "1"
-            body["reminder_version"] = "1"
+            body["contextual_weather"] = "2"
+            body["reminder_version"] = "2"
             body["lights_version"] = "2"
         }
         if let voice = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voice.isEmpty {
@@ -172,14 +175,14 @@ struct FishLightDelivery {
         try? Self.configureAudio(systemManaged:true,active:false)
     }
     static func acceptsNavigationFinal(isFinal: Bool, isOwner: Bool, version: Int?) -> Bool {
-        VoiceProvider.fish.supportsSpokenNavigation && isFinal && isOwner && version == 1
+        VoiceProvider.fish.supportsSpokenNavigation && isFinal && isOwner && (version == 1 || version == 2)
     }
     private func finalTranscript(id:String,identity:Participant.Identity,text:String,isFinal:Bool) {
         // The host reads the turn's meaning; a finished owner turn only makes
         // the app ask sooner whether it was a request for directions.
         guard !closed else { return }
         let isOwner = identity == room.localParticipant.identity
-        if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 2 {
+        if token?.navigation_version != nil {
             if weatherFinal.receive(id: id, text: text, isFinal: isFinal, isOwner: isOwner) {
                 cancelWeather()
             }
@@ -190,13 +193,17 @@ struct FishLightDelivery {
     /// Whether an offered verdict may be acted on now. One that cannot is left
     /// unacknowledged, so the host offers it again or tells the owner it failed.
     static func takesNavigation(closed:Bool,silenced:Bool,prompting:Bool,version:Int?,handled:Bool) -> Bool {
-        !closed && !silenced && !prompting && version == 1 && !handled
+        !closed && !silenced && !prompting && (version == 1 || version == 2) && !handled
     }
+    private var navigationTurnID: String?
+
     private func receiveNavigation(_ verdicts:[NavigationVerdict]) async {
         for verdict in verdicts {
             guard Self.takesNavigation(closed:closed,silenced:navigationSilenced,prompting:session?.navigation.prompting == true,version:token?.navigation_version,handled:handledNavigation.contains(verdict.id)),
                   let intent=NavigationIntent(kind:verdict.intent,destination:verdict.destination,option:verdict.option),
                   let token else { continue }
+            let final = verdict.ownerTurn.flatMap { weatherFinal.matchingFinalID($0, preservingPunctuation: true) }
+            if token.navigation_version == 2 && final == nil { continue }
             // Acknowledge first: the host confirms this is still the owner's
             // latest request, and only then does anything start.
             var request=URLRequest(url:host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/navigation/ack"))
@@ -208,18 +215,20 @@ struct FishLightDelivery {
             if status == 409 { handledNavigation.insert(verdict.id);continue }
             guard status == 204,Self.takesNavigation(closed:closed,silenced:navigationSilenced,prompting:session?.navigation.prompting == true,version:token.navigation_version,handled:handledNavigation.contains(verdict.id)) else { continue }
             handledNavigation.insert(verdict.id)
+            if let owner = verdict.ownerTurn, weatherFinal.matchingFinalID(owner, preservingPunctuation: true) != final { continue }
+            navigationTurnID = verdict.id
             cancelWeather()
             session?.receiveNavigationIntent(id:"fish:" + verdict.id,intent:intent)
         }
     }
     private func receiveReminders(_ verdicts: [ReminderVerdict], token: FishSessionToken) {
-        guard !closed, !navigationSilenced, token.reminder_version == 1,
+        guard !closed, !navigationSilenced, token.reminder_version == 2,
               reminderTask == nil, let verdict = verdicts.first else { return }
         reminderTask = Task {
             defer { reminderTask = nil }
             let reply = await reminderDelivery.receive(verdict, currentFinal: { ownerTurn in
                 guard !self.closed, !self.navigationSilenced else { return nil }
-                return self.weatherFinal.matchingFinalID(ownerTurn)
+                return self.weatherFinal.matchingFinalID(ownerTurn, preservingPunctuation: true)
             }, claim: {
                 await self.sendReminder(verdict.id, token: token) == 204
             }, save: {
@@ -237,7 +246,7 @@ struct FishLightDelivery {
         var body: [String: Any] = ["id": id]
         if let reply {
             body["answer"] = reply.text
-            body["clarifying"] = reply.clarifying
+            body["saved"] = reply.saved
         }
         var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/reminders"))
         request.httpMethod = "POST"
@@ -267,13 +276,15 @@ struct FishLightDelivery {
     }
 
     private func receiveWeather(_ verdicts: [WeatherVerdict], token: FishSessionToken) {
-        guard !closed, !navigationSilenced, token.weather_version == 1,
+        guard !closed, !navigationSilenced, (token.weather_version == 1 || token.weather_version == 2),
               weatherInFlight == nil, let verdict = verdicts.first,
-              !handledWeather.contains(verdict.id), weatherFinal.matches(verdict.ownerTurn) else { return }
+              !handledWeather.contains(verdict.id),
+              let final = weatherFinal.matchingFinalID(verdict.ownerTurn, preservingPunctuation: true) else { return }
         weatherInFlight = verdict.id
         weatherTask = Task {
             guard await sendWeather(verdict.id, token: token) == 204,
-                  weatherInFlight == verdict.id, !Task.isCancelled else {
+                  weatherInFlight == verdict.id, !Task.isCancelled,
+                  weatherFinal.matchingFinalID(verdict.ownerTurn, preservingPunctuation: true) == final else {
                 if weatherInFlight == verdict.id, !Task.isCancelled { cancelWeather() }
                 return
             }
@@ -284,13 +295,29 @@ struct FishLightDelivery {
                 await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token)
             }
             do {
-                let answer = try await weather.answer(verdict.intent)
-                try Task.checkCancellation()
-                guard weatherInFlight == verdict.id else { return }
-                weatherTimeout?.cancel()
-                await finishWeather(verdict.id, answer: answer, token: token)
+                if let places = verdict.places, token.weather_version == 2 {
+                    let readings = try await ContextualWeather(places: weather).fetch(places)
+                    try Task.checkCancellation()
+                    guard weatherInFlight == verdict.id else { return }
+                    weatherTimeout?.cancel()
+                    let status = await sendWeather(verdict.id, readings: readings, token: token)
+                    if status == 204 { handledWeather.insert(verdict.id); cancelWeather() }
+                    else if weatherInFlight == verdict.id { await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token) }
+                } else if let intent = verdict.intent, token.weather_version == 1 {
+                    let answer = try await weather.answer(intent)
+                    try Task.checkCancellation()
+                    guard weatherInFlight == verdict.id else { return }
+                    weatherTimeout?.cancel()
+                    await finishWeather(verdict.id, answer: answer, token: token)
+                } else {
+                    await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token)
+                }
+            } catch is CancellationError {
+                // A newer utterance or End superseded this lookup.
             } catch {
-                // A newer completed utterance, navigation, or End supersedes this lookup.
+                guard !Task.isCancelled else { return }
+                weatherTimeout?.cancel()
+                await finishWeather(verdict.id, answer: VoiceWeather.failure(error), token: token)
             }
         }
     }
@@ -306,16 +333,18 @@ struct FishLightDelivery {
         if weatherInFlight == id { cancelWeather() }
     }
 
-    private func sendWeather(_ id: String, answer: String? = nil, token: FishSessionToken) async -> Int? {
+    private func sendWeather(_ id: String, answer: String? = nil, readings: [WeatherReadings]? = nil, token: FishSessionToken) async -> Int? {
         guard !closed, !Task.isCancelled else { return nil }
-        var body = ["id": id]
+        var body: [String: Any] = ["id": id]
         body["answer"] = answer
+        body["readings"] = readings?.map(\.fields)
         var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/weather"))
         request.httpMethod = "POST"
-        request.timeoutInterval = 5
+        request.timeoutInterval = readings == nil ? 5 : 12
         request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONEncoder().encode(body)
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        request.httpBody = data
         guard let (_, response) = try? await PrivateHTTP.data(for: request) else { return nil }
         return (response as? HTTPURLResponse)?.statusCode
     }
@@ -328,7 +357,15 @@ struct FishLightDelivery {
         weatherInFlight = nil
     }
 
-    struct NavigationVerdict:Decodable,Equatable { let id:String;let intent:String;let destination:String?;let option:Int? }
+    struct NavigationVerdict: Decodable, Equatable {
+        let id: String
+        let intent: String
+        let destination: String?
+        let option: Int?
+        let ownerTurn: String?
+
+        enum CodingKeys: String, CodingKey { case id, intent, destination, option, ownerTurn = "owner_turn" }
+    }
     private struct PlaceMatch:Decodable { let matches:[Int]?;let ask:[Int]? }
     static func placeMatch(_ data:Data,count:Int) throws -> NavigationMatch {
         let reply=try JSONDecoder().decode(PlaceMatch.self,from:data)
@@ -348,7 +385,11 @@ struct FishLightDelivery {
         request.httpMethod="POST";request.timeoutInterval=10
         request.setValue("Bearer \(credential)",forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        request.httpBody=try JSONSerialization.data(withJSONObject:["query":query,"candidates":candidates.map { ["name":$0.name,"town":$0.town,"miles":$0.miles] as [String:Any] }])
+        var body: [String: Any] = ["query": query, "candidates": candidates.map {
+            ["name": $0.name, "town": $0.town, "miles": $0.miles] as [String: Any]
+        }]
+        body["id"] = navigationTurnID
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data,response)=try await PrivateHTTP.data(for:request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try Self.placeMatch(data,count:candidates.count)
@@ -357,7 +398,7 @@ struct FishLightDelivery {
         guard !closed else { return }
         if identity==room.localParticipant.identity {
             lastUserSpeech=Date()
-            if token?.weather_version == 1 || token?.reminder_version == 1 || token?.lights_version == 2 { weatherFinal.started(id: id) }
+            if token?.navigation_version != nil { weatherFinal.started(id: id) }
         }
         session?.receiveFishTranscript(id:id,role:identity==room.localParticipant.identity ? "You":"Hermes",text:text)
     }

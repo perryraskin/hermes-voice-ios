@@ -41,14 +41,16 @@ struct WeatherIntent: Decodable, Equatable {
 struct WeatherVerdict: Decodable {
     let id: String
     let ownerTurn: String
-    let intent: WeatherIntent
+    let intent: WeatherIntent?
+    let places: [String?]?
 
     init(from decoder: Decoder) throws {
-        enum Key: String, CodingKey { case id, ownerTurn = "owner_turn" }
+        enum Key: String, CodingKey { case id, places, ownerTurn = "owner_turn" }
         let fields = try decoder.container(keyedBy: Key.self)
         id = try fields.decode(String.self, forKey: .id)
         ownerTurn = try fields.decode(String.self, forKey: .ownerTurn)
-        intent = try WeatherIntent(from: decoder)
+        places = try fields.decodeIfPresent([String?].self, forKey: .places)
+        intent = places == nil ? try WeatherIntent(from: decoder) : nil
     }
 }
 
@@ -253,18 +255,24 @@ enum WeatherLookupFailure: Error {
             return try conditions.spoken(intent, at: reference, place: place)
         } catch is CancellationError {
             throw CancellationError()
-        } catch NavigationFailure.permission {
-            return "For weather here, open Hermes settings on iPhone and allow location, or tell me a city."
-        } catch NavigationFailure.location {
-            return "I couldn't get your current location. Try again or tell me a city."
-        } catch WeatherError.permissionDenied {
-            return "This Hermes build needs WeatherKit enabled in Apple Developer and a newly signed update."
-        } catch WeatherLookupFailure.unknownPlace {
-            return "I couldn't find that place in Apple Maps. Try saying the city and state or country."
-        } catch WeatherLookupFailure.ambiguousPlace {
-            return "Which city did you mean? Try saying the city and state or country."
         } catch {
-            return Self.unavailable
+            return Self.failure(error)
+        }
+    }
+
+    static func failure(_ error: Error) -> String {
+        switch error {
+        case NavigationFailure.permission:
+            return "For weather here, open Hermes settings on iPhone and allow location, or tell me a city."
+        case NavigationFailure.location:
+            return "I couldn't get your current location. Try again or tell me a city."
+        case WeatherError.permissionDenied:
+            return "Apple Weather didn't authorize this build."
+        case WeatherLookupFailure.unknownPlace:
+            return "I couldn't find that place in Apple Maps. Which area did you mean?"
+        case WeatherLookupFailure.ambiguousPlace:
+            return "Which city did you mean? A state or country would help."
+        default: return unavailable
         }
     }
 
@@ -309,5 +317,92 @@ enum WeatherLookupFailure: Error {
                                          low: $0.lowTemperature, high: $0.highTemperature) }
             )
         })
+    }
+}
+
+/// Measured data only. The host answers the natural question after receiving
+/// local clocks and readings. The transport never transfers device coordinates.
+struct WeatherReadings {
+    let fields: [String: Any]
+}
+
+@MainActor struct ContextualWeather {
+    let places: VoiceWeather
+    var now: () -> Date = Date.init
+
+    func fetch(_ queries: [String?]) async throws -> [WeatherReadings] {
+        guard (1...2).contains(queries.count) else { throw WeatherLookupFailure.unavailable }
+        if queries.count == 1 { return [try await fetch(queries[0])] }
+        async let first = fetch(queries[0])
+        async let second = fetch(queries[1])
+        return try await [first, second]
+    }
+
+    private func fetch(_ query: String?) async throws -> WeatherReadings {
+        let place: WeatherPlace
+        if let query { place = try await places.namedPlace(query) }
+        else { place = try await places.currentPlace() }
+        try Task.checkCancellation()
+        let reference = now()
+        let start = Date(timeIntervalSince1970: floor(reference.timeIntervalSince1970 / 3600) * 3600)
+        let (current, hourly, daily, minute, alerts) = try await WeatherService.shared.weather(
+            for: place.location, including: .current,
+            .hourly(startDate: start, endDate: start.addingTimeInterval(240 * 3600)), .daily, .minute, .alerts)
+        try Task.checkCancellation()
+
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = place.timeZone
+        func time(_ date: Date) -> String { formatter.string(from: date) }
+        func temperature(_ value: Measurement<UnitTemperature>) -> Double {
+            round(value.converted(to: .fahrenheit).value * 10) / 10
+        }
+        func percent(_ value: Double) -> Double { round(value * 100) }
+        func speed(_ value: Measurement<UnitSpeed>) -> Double { round(value.converted(to: .milesPerHour).value) }
+        func distance(_ value: Measurement<UnitLength>) -> Double {
+            round(value.converted(to: .miles).value * 10) / 10
+        }
+        func inches(_ value: Measurement<UnitLength>) -> Double {
+            round(value.converted(to: .inches).value * 100) / 100
+        }
+        let currentFields: [String: Any] = [
+            "time": time(current.date), "condition": current.condition.description,
+            "temp_F": temperature(current.temperature), "feels_F": temperature(current.apparentTemperature),
+            "dewpoint_F": temperature(current.dewPoint), "cloud_pct": percent(current.cloudCover),
+            "humidity_pct": percent(current.humidity), "wind_mph": speed(current.wind.speed),
+            "wind_from_deg": current.wind.direction.value,
+            "uv_index": current.uvIndex.value, "visibility_miles": distance(current.visibility),
+            "pressure_hPa": current.pressure.converted(to: .hectopascals).value,
+            "precipitation_mm_per_hour": current.precipitationIntensity.converted(to: .metersPerSecond).value * 3_600_000
+        ]
+        let hours: [[Any]] = hourly.prefix(240).map { hour in
+            [time(hour.date), hour.condition.description, temperature(hour.temperature),
+             temperature(hour.apparentTemperature), String(describing: hour.precipitation),
+             percent(hour.precipitationChance), inches(hour.precipitationAmount), inches(hour.snowfallAmount),
+             speed(hour.wind.speed), hour.wind.gust.map(speed) as Any? ?? NSNull(), hour.wind.direction.value,
+             percent(hour.humidity), percent(hour.cloudCover), hour.uvIndex.value,
+             distance(hour.visibility), temperature(hour.dewPoint), round(hour.pressure.converted(to: .hectopascals).value)]
+        }
+        let days: [[Any]] = daily.prefix(10).map { day in
+            [time(day.date), day.condition.description, temperature(day.lowTemperature), temperature(day.highTemperature),
+             percent(day.precipitationChance), String(describing: day.precipitation),
+             inches(day.precipitationAmountByType.rainfall), inches(day.snowfallAmount),
+             day.uvIndex.value, day.sun.sunrise.map(time) as Any? ?? NSNull(), day.sun.sunset.map(time) as Any? ?? NSNull()]
+        }
+        let minutes: [[Any]]? = minute?.prefix(61).map { sample in
+            [time(sample.date), String(describing: sample.precipitation), percent(sample.precipitationChance)]
+        }
+        let alertSummaries: [String]? = alerts?.map(\.summary)
+        return WeatherReadings(fields: [
+            "place": place.name ?? query ?? "current location", "local_now": time(reference),
+            "timezone": place.timeZone.identifier, "current": currentFields,
+            "hourly_columns": ["time", "condition", "temp_F", "feels_F", "precipitation_type", "precipitation_pct",
+                               "precipitation_inches", "snow_inches", "wind_mph", "gust_mph", "wind_from_deg",
+                               "humidity_pct", "cloud_pct", "uv_index", "visibility_miles", "dewpoint_F", "pressure_hPa"],
+            "hourly": hours,
+            "daily_columns": ["time", "condition", "low_F", "high_F", "precipitation_pct", "precipitation_type",
+                              "rain_inches", "snow_inches", "uv_index", "sunrise", "sunset"],
+            "daily": days, "minute_columns": ["time", "precipitation_type", "precipitation_pct"],
+            "minute": minutes as Any? ?? NSNull(), "alerts": alertSummaries as Any? ?? NSNull()
+        ])
     }
 }

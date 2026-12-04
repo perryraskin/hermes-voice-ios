@@ -15,62 +15,41 @@ final class VoiceRemindersTests: XCTestCase {
         ISO8601DateFormatter().date(from: iso)!
     }
 
-    private func due(_ timing: String?, at now: Date, in calendar: Calendar,
-                     file: StaticString = #filePath, line: UInt = #line) -> DateComponents? {
-        guard case .due(let due) = ReminderSchedule.resolve(timing, now: now, calendar: calendar) else {
-            XCTFail("Expected a valid reminder schedule", file: file, line: line)
-            return nil
-        }
-        return due
+    private func fields(_ day: Int = 4, _ hour: Int? = 9, _ minute: Int? = 0,
+                        month: Int = 12) -> [String: Any] {
+        var schedule: [String: Any] = ["year": 2026, "month": month, "day": day, "timezone": "America/New_York"]
+        schedule["hour"] = hour
+        schedule["minute"] = minute
+        return schedule
     }
 
-    func testDateOnlyAndRelativeTimingInThePhoneTimeZone() {
+    func testValidatesModelDateFieldsAndRejectsOldSpeechWireFormat() throws {
         let now = date("2026-12-04T01:50:00Z")
-        XCTAssertNil(due(nil, at: now, in: eastern))
-        XCTAssertEqual(due("today", at: now, in: eastern)?.day, 3)
-        XCTAssertNil(due("today", at: now, in: eastern)?.hour)
-        XCTAssertEqual(due("tomorrow", at: now, in: eastern)?.day, 4)
-        XCTAssertEqual(due("tomorrow", at: now, in: calendar("Asia/Tokyo"))?.day, 5)
-        XCTAssertEqual(due("on Saturday", at: now, in: eastern)?.day, 5)
-        XCTAssertEqual(due("at 9pm tomorrow", at: now, in: eastern)?.hour, 21)
-        XCTAssertEqual(due("in thirty minutes", at: now, in: eastern)?.minute, 20)
-        XCTAssertEqual(due("at 9 tomorrow PM", at: now, in: eastern)?.hour, 21)
-        let relative = due("in 20 minutes", at: now, in: eastern)
-        XCTAssertEqual(relative?.hour, 21)
-        XCTAssertEqual(relative?.minute, 10)
-        XCTAssertEqual(relative?.timeZone, eastern.timeZone)
+        var allDayFields = fields(4, nil, nil)
+        allDayFields["hour"] = NSNull()
+        allDayFields["minute"] = NSNull()
+        let allDay = try verdict("reminder", title: "Call", due: allDayFields)
+        XCTAssertEqual(allDay.due?.validated(at: now)?.day, 4)
+        XCTAssertNil(allDay.due?.validated(at: now)?.hour)
+        let timed = try verdict("reminder", title: "Call", due: fields(4, 20, 45))
+        XCTAssertEqual(timed.due?.validated(at: now)?.timeZone, eastern.timeZone)
+        XCTAssertEqual(timed.due?.validated(at: now)?.minute, 45)
+        let impossible = try verdict("reminder", title: "Call", due: fields(31, month: 11))
+        XCTAssertNil(impossible.due?.validated(at: now))
+        let legacy = #"{"id":"turn","intent":"reminder","owner_turn":"late","title":"Call","timing":"tomorrow"}"#
+        XCTAssertThrowsError(try JSONDecoder().decode(ReminderVerdict.self, from: Data(legacy.utf8)))
     }
 
-    func testBareClockNeedsMeridiemAndTimedRemindersRejectInvalidLocalTimes() {
-        let now = date("2026-12-03T16:00:00Z")
-        guard case .meridiem(let day, let hour, let minute) =
-            ReminderSchedule.resolve("tomorrow at nine", now: now, calendar: eastern) else {
-            return XCTFail("Expected one AM or PM question")
-        }
-        XCTAssertEqual(hour, 9)
-        guard case .due(let clarified) = ReminderSchedule.clarify("9 in the morning", day: day, hour: hour,
-                                                                minute: minute, now: now, calendar: eastern) else {
-            return XCTFail("Expected an exact local time")
-        }
-        XCTAssertEqual(clarified?.day, 4)
-        XCTAssertEqual(clarified?.hour, 9)
-        guard case .invalid = ReminderSchedule.clarify("whatever", day: day, hour: hour,
-                                                       minute: minute, now: now, calendar: eastern) else {
-            return XCTFail("An unanswered question must not resolve")
-        }
-        guard case .invalid = ReminderSchedule.resolve("tomorrow at 2:30 am",
-            now: date("2026-03-07T16:00:00Z"), calendar: eastern) else {
-            return XCTFail("A nonexistent local time must not resolve")
-        }
-        guard case .invalid = ReminderSchedule.resolve("tomorrow at 1:30 am",
-            now: date("2026-10-31T16:00:00Z"), calendar: eastern) else {
-            return XCTFail("A repeated local time must not resolve")
-        }
+    func testTimedRemindersRejectSkippedAndRepeatedLocalTimes() throws {
+        let skipped = try verdict("reminder", title: "Call", due: fields(8, 2, 30, month: 3))
+        XCTAssertNil(skipped.due?.validated(at: date("2026-03-07T16:00:00Z")))
+        let repeated = try verdict("reminder", title: "Call", due: fields(1, 1, 30, month: 11))
+        XCTAssertNil(repeated.due?.validated(at: date("2026-10-31T16:00:00Z")))
     }
 
     @MainActor func testReminderDeliveryRechecksCurrentOwnerFinalAndCommitsAtMostOnce() async throws {
         let words = "remind me to call the dentist"
-        let request = try verdict("reminder", title: "call the dentist", timing: nil, owner: words)
+        let request = try verdict("reminder", title: "call the dentist", due: nil, owner: words)
         let delivery = ReminderTurnDelivery()
         var transcripts = WeatherFinalTurn()
         var claims = 0
@@ -116,7 +95,7 @@ final class VoiceRemindersTests: XCTestCase {
     }
 
     @MainActor func testMissingPermissionSpeaksSetupWithoutOpeningPrompt() throws {
-        let utterance = try verdict("reminder", title: "call the dentist", timing: nil)
+        let utterance = try verdict("reminder", title: "call the dentist", due: nil)
         XCTAssertEqual(VoiceReminders(authorization: { .notDetermined }).answer(utterance).text, VoiceReminders.setup)
         XCTAssertEqual(VoiceReminders(authorization: { .denied }).answer(utterance).text, VoiceReminders.denied)
     }
@@ -136,28 +115,25 @@ final class VoiceRemindersTests: XCTestCase {
         let delivery = ReminderTurnDelivery()
         var sequence = 0
         var final = WeatherFinalTurn()
-        func turn(_ kind: String, title: String?, timing: String?, speech: String) async throws -> VoiceReminders.Reply {
+        func turn(title: String, due: [String: Any]?, speech: String,
+                  revise: String? = nil) async throws -> VoiceReminders.Reply {
             sequence += 1
-            final.receive(id: String(sequence), text: speech, isFinal: true, isOwner: true)
-            let parsed = try verdict(kind, title: title, timing: timing, owner: speech)
+            let id = String(sequence)
+            final.receive(id: id, text: speech, isFinal: true, isOwner: true)
+            let parsed = try verdict("reminder", title: title, due: due, owner: speech, id: id, revise: revise)
             let answer = await delivery.receive(parsed, currentFinal: { final.matchingFinalID($0) },
                                                 claim: { true }, save: { reminders.answer(parsed) })
             return try XCTUnwrap(answer)
         }
 
-        let undatedReply = try await turn("reminder", title: unscheduled, timing: nil, speech: "Remind me to " + unscheduled)
-        XCTAssertEqual(undatedReply.text, "Saved “\(unscheduled)” in Apple Reminders.")
-        let timedSpeech = "Remind me to " + scheduled + " tomorrow at 9"
-        let question = try await turn("reminder", title: scheduled, timing: "tomorrow at 9", speech: timedSpeech)
-        XCTAssertEqual(question.text, "Did you mean 9 AM or 9 PM?")
-        XCTAssertTrue(question.clarifying)
-        let unclear = try await turn("reminder_time", title: nil, timing: nil, speech: "maybe")
-        XCTAssertEqual(unclear.text, VoiceReminders.invalidTime)
-        let expired = try await turn("reminder_time", title: nil, timing: nil, speech: "AM")
-        XCTAssertEqual(expired.text, VoiceReminders.invalidTime)
-        _ = try await turn("reminder", title: scheduled, timing: "tomorrow at 9", speech: timedSpeech)
-        let receipt = try await turn("reminder_time", title: nil, timing: nil, speech: "AM")
+        let undatedReply = try await turn(title: unscheduled, due: nil, speech: "Log " + unscheduled)
+        XCTAssertTrue(undatedReply.saved)
+        let receipt = try await turn(title: scheduled, due: fields(4, 10, 30), speech: "Morning, after the appointment")
         XCTAssertTrue(receipt.text.hasPrefix("Saved “\(scheduled)”"))
+        let updated = try await turn(title: scheduled, due: fields(), speech: "Actually make that nine", revise: "2")
+        XCTAssertTrue(updated.text.hasPrefix("Updated “\(scheduled)”"))
+        let wrong = try await turn(title: scheduled, due: fields(), speech: "Edit another reminder", revise: "external")
+        XCTAssertFalse(wrong.saved)
         let saved: [EKReminder] = await withCheckedContinuation { continuation in
             let predicate = store.predicateForReminders(in: [list])
             store.fetchReminders(matching: predicate) { continuation.resume(returning: $0 ?? []) }
@@ -169,16 +145,19 @@ final class VoiceRemindersTests: XCTestCase {
         XCTAssertEqual(dated.dueDateComponents?.day, 4)
         XCTAssertEqual(dated.dueDateComponents?.hour, 9)
         XCTAssertEqual(dated.alarms?.first?.absoluteDate, date("2026-12-04T14:00:00Z"))
+        XCTAssertEqual(dated.alarms?.count, 1)
+        try store.remove(undated, commit: true)
+        try store.remove(dated, commit: true)
         #else
         throw XCTSkip("Uses the simulator's Reminders database")
         #endif
     }
 
-    private func verdict(_ intent: String, title: String?, timing: String?,
-                         owner: String = "remind me") throws -> ReminderVerdict {
-        var json: [String: String] = ["id": "turn", "intent": intent, "owner_turn": owner]
+    private func verdict(_ intent: String, title: String?, due: [String: Any]?,
+                         owner: String = "remind me", id: String = "turn", revise: String? = nil) throws -> ReminderVerdict {
+        var json: [String: Any] = ["id": id, "intent": intent, "owner_turn": owner, "due": due as Any? ?? NSNull()]
         json["title"] = title
-        json["timing"] = timing
-        return try JSONDecoder().decode(ReminderVerdict.self, from: JSONEncoder().encode(json))
+        json["revise"] = revise
+        return try JSONDecoder().decode(ReminderVerdict.self, from: JSONSerialization.data(withJSONObject: json))
     }
 }

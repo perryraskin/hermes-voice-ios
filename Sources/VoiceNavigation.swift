@@ -84,11 +84,6 @@ struct NavigationDirections {
         return VoiceNavigation(location: { try await locator.current() }, search: searchPlaces, match: match,
                                open: open, say: say)
     }
-    static func normalized(_ name: String) -> String {
-        let words = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
-            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        return (words.first == "the" ? Array(words.dropFirst()) : words).joined(separator: " ")
-    }
     /// Apple's search returns a sample of the matches in a region, not all of them, so one
     /// wide search can omit the branch next door. Search every distance and merge.
     static let searchWidths: [CLLocationDistance] = [5000, 12000, 24000, 40000]
@@ -175,9 +170,9 @@ struct NavigationDirections {
                     }
                     let verdict: NavigationMatch
                     do { verdict = try await match(query, candidates) } catch {
-                        // Without the host's judgement only an identical name is safe to start.
                         guard generation == epoch, !Task.isCancelled else { return }
-                        verdict = .matches(sorted.indices.filter { Self.normalized(sorted[$0].name ?? "") == Self.normalized(query) })
+                        await prompt("I found places in Maps, but couldn't check which one you meant.")
+                        return
                     }
                     guard generation == epoch, !Task.isCancelled else { return }
                     switch verdict {
@@ -238,7 +233,11 @@ struct NavigationDirections {
         guard epoch == generation, !Task.isCancelled else { return }
         let success = await open(directions)
         guard epoch == generation else { return }
-        if !success { await prompt("I couldn't open driving directions in Apple Maps from this session.") }
+        if success {
+            await prompt("Opened driving directions to \(item.name ?? "your destination").")
+        } else {
+            await prompt("I couldn't open driving directions in Apple Maps from this session.")
+        }
     }
     private func clearRequest() {
         generation = UUID()
@@ -347,7 +346,11 @@ enum NavigationFailure: Error { case permission, location }
         stop()
         self.standalone = standalone
         do {
-            if standalone { try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio) }
+            if standalone {
+                // The short handoff receipt shares audio with Maps and whatever
+                // the driver was already listening to.
+                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: .mixWithOthers)
+            }
             try AVAudioSession.sharedInstance().setActive(true)
         } catch { self.standalone = false; return }
         await withCheckedContinuation { continuation in
