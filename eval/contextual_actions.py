@@ -14,7 +14,7 @@ from aiohttp import ClientSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 from fish_trial import ask_model, model_json
-from voice_actions import action_question, lighting_review_question, validate_action
+from voice_actions import action_question, validate_action
 from voice_lights import LIGHTS_INTENT_PROMPT, Light
 
 NOW = datetime(2026, 12, 3, 20, tzinfo=ZoneInfo("America/New_York"))
@@ -270,6 +270,8 @@ CATALOG = [
 
 
 def passes(want, got):
+    if got.get("intent") == "weather" and "place" in got and "places" not in got:
+        got = got | {"places": [got["place"]]}
     for key, expected in want.items():
         if key == "no write":
             if got.get("action") in ("on", "off", "brightness", "color") or got.get("intent") in ("directions", "reminder"):
@@ -323,11 +325,6 @@ async def main(args):
                                              reminder=True, weather=True, catalog=CATALOG,
                                              prior=context.get("verified_reminder"))
                     routed = time.monotonic() - started
-                    if result.get("action") in ("on", "off", "brightness", "color"):
-                        check = lighting_review_question(context, result)
-                        approval = model_json(await ask_model(http, config, check, min(4.25, max(.1, 7.5-routed)))) or {}
-                        if approval.get("approved") is not True:
-                            result = {"intent":"clarify", "write_rejected":True}
                 except Exception as error:
                     result = {"error": type(error).__name__}
                     if getattr(error, "status", None):

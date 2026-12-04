@@ -630,7 +630,7 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
         lighting_catalog = None
         if lights_enabled:
             prompt += '\n'+LIGHTS_INTENT_PROMPT
-            lighting_catalog = await self.lights.snapshot()
+            lighting_catalog = await self.lights.snapshot(max_age=2 if contextual else 0)
             context['lighting_catalog'] = ([light.model_data() for light in lighting_catalog]
                                            if lighting_catalog is not None else None)
             changes = self.db.execute(
@@ -656,8 +656,10 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                 "ORDER BY rowid DESC LIMIT 8", (sid, arrived - 300)).fetchall()
             actions = [dict(json.loads(value), id=key) for key, value in recent]
             prior = next((action for action in actions if action.get('saved')), None)
-            context['recent_actions'] = [action for action in reversed(actions)
-                                         if action['intent'] in ('weather', 'directions', 'clarify')]
+            context['recent_actions'] = [
+                {key: action[key] for key in ('intent', 'place', 'places', 'period', 'destination', 'question') if key in action}
+                for action in reversed(actions) if action['intent'] in ('weather', 'directions', 'clarify')
+            ]
             context['verified_reminder'] = prior
             question = voice_actions.action_question(context, reminder=reminder_enabled,
                                                      weather=weather_enabled, lights=lights_enabled,
@@ -678,15 +680,6 @@ CREATE TABLE IF NOT EXISTS fish_runs (session TEXT, digest TEXT, status TEXT, re
                         value, history[-1]['content'], now=now, options=options, prior=prior,
                         reminder=reminder_enabled, weather=weather_enabled,
                         catalog=(lighting_catalog or []) if lights_enabled else None)
-                    if intent.get('action') in ('on', 'off', 'brightness', 'color'):
-                        review = voice_actions.lighting_review_question(context, intent)
-                        remaining = max(.1, arrived + 7.5 - time.time())
-                        try:
-                            approval = model_json(await ask_model(http, self.config, review, min(4.25, remaining))) or {}
-                        except (ClientError, asyncio.TimeoutError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-                            approval = {}
-                        if approval.get('approved') is not True:
-                            intent = {'intent':'clarify','question':"I couldn't verify which lighting change you meant."}
                     if intent['intent'] == 'weather':
                         intent['context'] = earlier
                 else:

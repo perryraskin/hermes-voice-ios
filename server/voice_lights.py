@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import dataclass
 import re
+import time
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -28,7 +29,8 @@ LIGHTS_INTENT_PROMPT = (
     '{"intent":"lights","action":"question","question":"<one short question using room or fixture names>"}; '
     'or {"intent":"lights","action":"schedule|unsupported|cancel"}. '
     'If lighting_catalog is null, route a lighting request as unsupported. '
-    'Leave unrelated requests to their existing intents.'
+    'Before returning a lighting write, check that its action and each selected entity directly follow the '
+    'current request, including the final correction. Leave unrelated requests to their existing intents.'
 )
 LIGHTS_UNDELIVERED = "I didn't get a finalized request for the lights. Please ask again."
 LIGHTS_UNCERTAIN = "I couldn't confirm all the lights. Please check their state."
@@ -126,6 +128,7 @@ class HomeLights:
         self.base = str(config.get('FISH_LIGHTS_HA_URL', '')).rstrip('/')
         self.token = config.get('FISH_LIGHTS_HA_TOKEN')
         switches = config.get('FISH_LIGHTS_LAMP_SWITCHES', ())
+        self._snapshot = None
         self.switches = frozenset(switches) if isinstance(switches, list) and all(
             isinstance(s, str) and s.startswith('switch.') and ENTITY.fullmatch(s) for s in switches
         ) else frozenset()
@@ -145,13 +148,16 @@ class HomeLights:
             await ws.send_json({'type': 'auth', 'access_token': self.token})
             if (await ws.receive_json())['type'] != 'auth_ok':
                 raise ValueError('Home Assistant authentication failed')
-            results = []
             for number, command in enumerate(commands, 1):
                 await ws.send_json({'id': number, 'type': command})
+            replies = {}
+            for _ in commands:
                 reply = await ws.receive_json()
-                if reply.get('id') != number or reply.get('success') is not True:
+                number = reply.get('id')
+                if type(number) is not int or not 1 <= number <= len(commands) or number in replies or reply.get('success') is not True:
                     raise ValueError('Home Assistant discovery failed')
-                results.append(reply['result'])
+                replies[number] = reply['result']
+            results = [replies[index] for index in range(1, len(commands) + 1)]
         states, entries, devices, areas = results
         registry = {entry['entity_id']: entry for entry in entries}
         device_by_id = {device['id']: device for device in devices}
@@ -191,12 +197,16 @@ class HomeLights:
                                 tuple(groups.get(entity_id, ()))))
         return sorted(lights, key=lambda light: light.entity_id)
 
-    async def snapshot(self):
+    async def snapshot(self, max_age=0):
+        if self._snapshot and time.monotonic() - self._snapshot[0] < max_age:
+            return self._snapshot[1]
         trace = TraceConfig()
         trace.on_request_redirect.append(refuse_redirect)
         try:
             async with ClientSession(timeout=ClientTimeout(total=2), trace_configs=[trace]) as http:
-                return await asyncio.wait_for(self.discover(http), timeout=1.5)
+                lights = await asyncio.wait_for(self.discover(http), timeout=1.5)
+                self._snapshot = (time.monotonic(), lights)
+                return lights
         except (ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
             return None
 

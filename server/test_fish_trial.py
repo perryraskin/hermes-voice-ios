@@ -14,7 +14,6 @@ class FishCallbackTests(AioHTTPTestCase):
         self.intent_reply = lambda asked: '{"intent":"none"}'
         self.native_handler = None
         self.reply_safe = False
-        self.light_approved = False
         async def native(request):
             body = await request.json()
             sid = request.headers['X-Hermes-Session-Id']
@@ -30,9 +29,6 @@ class FishCallbackTests(AioHTTPTestCase):
                         reply = await reply
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': reply}}]})
-                if question.startswith(voice_actions.LIGHT_REVIEW_PROMPT):
-                    return web.json_response({'choices':[{'finish_reason':'stop','message':{
-                        'content':json.dumps({'approved':self.light_approved})}}]})
                 if question.startswith(voice_actions.RECOVERY_PROMPT):
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': 'Hello from the read-only fallback.'}}]})
@@ -115,17 +111,18 @@ class FishCallbackTests(AioHTTPTestCase):
         self.assertFalse(self.bridge.offered_navigation('registered'))
         self.assertEqual(self.executions, 0)
 
-    async def test_contextual_light_write_requires_independent_agreement(self):
+    async def test_contextual_lighting_keeps_unknown_entities_out_of_write_verdict(self):
         self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2,timezone='UTC',lights_version=2")
         self.bridge.db.commit()
-        self.intent_reply = lambda _: '{"intent":"lights","action":"off","entities":["light.bars"]}'
-        body = self.body()
-        body['messages'] = [{'role':'user','content':'Use the table lights only'}]
+        self.intent_reply = lambda _: '{"intent":"lights","action":"off","entities":["switch.not_a_lamp"]}'
         from voice_lights import Light
         with patch.object(self.bridge.lights, 'snapshot', return_value=[Light('light.bars','Bars','Lounge','on',())]):
-            self.assertIn("couldn't verify", await self.said(await self.send(body)))
-        self.assertIsNone(self.bridge.offered_phone_verdict('registered'))
-        self.assertEqual(self.executions, 0)
+            result = await self.bridge.navigation_turn(
+                'registered', 'light-test', [{'role': 'user', 'content': 'Turn it off'}],
+                lights_enabled=True, contextual=True)
+        self.assertEqual(result['action'], 'unsupported')
+        self.assertNotIn('entities', result)
+        self.assertEqual(len(self.intent_questions), 1)
 
     async def test_contextual_model_failure_does_not_route_to_general_tools(self):
         self.bridge.db.execute("UPDATE fish_sessions SET navigation_version=2,timezone='UTC'")

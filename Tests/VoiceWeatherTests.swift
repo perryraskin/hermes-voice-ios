@@ -67,6 +67,16 @@ final class VoiceWeatherTests: XCTestCase {
         XCTAssertNil(verdict.intent)
     }
 
+    func testContextualWeatherDecodesLocalSummaryForOnePlace() throws {
+        let payload = """
+        {"id":"weather","owner_turn":"Will it rain tomorrow in Boston?","places":["Boston"],
+         "question":"Will it rain tomorrow in Boston?",
+         "summary":{"period":"tomorrow","question":"rain"}}
+        """
+        let forecast = try JSONDecoder().decode(WeatherVerdict.self, from: Data(payload.utf8))
+        XCTAssertEqual(forecast.intent, WeatherIntent(place: "Boston", period: .tomorrow, question: .rain))
+    }
+
     @MainActor func testWeekendRequestsAllHoursAndReportsUnspecifiedPrecipitation() async throws {
         let now = date("2026-12-02T12:00:00Z") // Wednesday in New York.
         let saturday = date("2026-12-05T05:00:00Z")

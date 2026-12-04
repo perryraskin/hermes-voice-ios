@@ -45,12 +45,16 @@ struct WeatherVerdict: Decodable {
     let places: [String?]?
 
     init(from decoder: Decoder) throws {
-        enum Key: String, CodingKey { case id, places, ownerTurn = "owner_turn" }
+        enum Key: String, CodingKey { case id, places, summary, ownerTurn = "owner_turn" }
         let fields = try decoder.container(keyedBy: Key.self)
         id = try fields.decode(String.self, forKey: .id)
         ownerTurn = try fields.decode(String.self, forKey: .ownerTurn)
         places = try fields.decodeIfPresent([String?].self, forKey: .places)
-        intent = places == nil ? try WeatherIntent(from: decoder) : nil
+        if let places, places.count == 1, let summary = try? fields.decode(WeatherIntent.self, forKey: .summary) {
+            intent = WeatherIntent(place: places[0], period: summary.period, question: summary.question)
+        } else {
+            intent = places == nil ? try WeatherIntent(from: decoder) : nil
+        }
     }
 }
 

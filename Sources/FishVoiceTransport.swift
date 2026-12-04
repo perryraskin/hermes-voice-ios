@@ -295,7 +295,7 @@ struct FishLightDelivery {
                 await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token)
             }
             do {
-                if let places = verdict.places, token.weather_version == 2 {
+                if let places = verdict.places, verdict.intent == nil, token.weather_version == 2 {
                     let readings = try await ContextualWeather(places: weather).fetch(places)
                     try Task.checkCancellation()
                     guard weatherInFlight == verdict.id else { return }
@@ -303,7 +303,7 @@ struct FishLightDelivery {
                     let status = await sendWeather(verdict.id, readings: readings, token: token)
                     if status == 204 { handledWeather.insert(verdict.id); cancelWeather() }
                     else if weatherInFlight == verdict.id { await finishWeather(verdict.id, answer: VoiceWeather.unavailable, token: token) }
-                } else if let intent = verdict.intent, token.weather_version == 1 {
+                } else if let intent = verdict.intent {
                     let answer = try await weather.answer(intent)
                     try Task.checkCancellation()
                     guard weatherInFlight == verdict.id else { return }

@@ -166,9 +166,13 @@ class HomeLightsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes, [])
 
     async def test_stale_snapshot_permissions_are_rechecked_before_writing(self):
+        original = await self.ha.snapshot(max_age=2)
         self.entries = [entry for entry in self.entries if entry['entity_id'] != BED]
+        self.assertIs(await self.ha.snapshot(max_age=2), original)
+        self.assertIn(BED, {light.entity_id for light in original})
         await self.act('on', [BED])
         self.assertEqual(self.writes, [])
+        self.assertNotIn(BED, {light.entity_id for light in await self.ha.snapshot()})
 
     async def test_callback_only_offers_and_device_claim_runs_exactly_once(self):
         from app import create_app
