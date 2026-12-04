@@ -40,3 +40,24 @@ class SemanticVerdictTests(unittest.TestCase):
         self.assertFalse(readback_seen([*heard[:-1], {'role': 'assistant', 'content': 'Different'}, heard[-1]],
                                        owner, prompt))
         self.assertFalse(readback_seen(heard, 'A different request', prompt))
+
+
+class ProjectDescriptionTests(unittest.TestCase):
+    def test_descriptions_come_from_the_voice_briefing(self):
+        import json, sqlite3, tempfile
+        from pathlib import Path
+        from fish_handoffs import projects
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'state.sqlite'
+            with sqlite3.connect(db) as conn:
+                conn.execute('CREATE TABLE projection_projects (project_id, title, deleted_at, archived_at)')
+                conn.executemany('INSERT INTO projection_projects VALUES (?,?,NULL,NULL)',
+                                 [('p1', 'Mergefox'), ('p2', 'Album Sync')])
+            briefing = Path(tmp) / 'briefing.json'
+            briefing.write_text(json.dumps({'projects': [{'id': 'p1', 'about': 'Code review for iPhone. ' * 9}]}))
+            rows = projects({'FISH_T3_PROJECT_DB': str(db), 'VOICE_BRIEFING_JSON': str(briefing)})
+            self.assertEqual([r['title'] for r in rows], ['Album Sync', 'Mergefox'])
+            self.assertNotIn('about', rows[0])
+            self.assertEqual(len(rows[1]['about']), 90)
+            briefing.write_text('not json')
+            self.assertNotIn('about', projects({'FISH_T3_PROJECT_DB': str(db), 'VOICE_BRIEFING_JSON': str(briefing)})[1])

@@ -32,7 +32,14 @@ A question explicitly asking to consult that agent is {"intent":"consult"} and i
 For T3, add optional title only if supplied. If the owner clearly directs work to one listed project,
 use its numeric option as project. Leave project absent if no project was chosen. Ask if a named
 destination is unavailable or there are competing destination projects. A project mentioned as a
-reference or comparison is not automatically the destination. Never invent projects or authorization."""
+reference or comparison is not automatically the destination. Never invent projects or authorization.
+Get the task right before it starts. Each task_projects entry may carry "about", a one-line description:
+use it to recognise which project he means even when he describes it instead of naming it. Work is
+ready when the project (for code work), the outcome he wants, and anything that would change the result
+are clear from the latest turn and the conversation. If one of those is genuinely unclear, ask one short
+clarify question that offers the likely options (for example the two projects that fit). Do not ask
+about details a capable engineer can decide; write them into the goal as assumptions instead. Ask at
+most two clarify questions for one piece of work; after that, hand off with stated assumptions."""
 
 
 RETURN_PROMPT = """Resolve the complete latest owner turn in an incoming decision call.
@@ -80,8 +87,20 @@ def projects(config):
                               'AND archived_at IS NULL ORDER BY title LIMIT 128').fetchall()
     except sqlite3.Error:
         return []
-    return [{'option': index, 'id': key, 'title': title[:120]}
+    about = project_descriptions(config)
+    return [{'option': index, 'id': key, 'title': title[:120], **({'about': about[key]} if about.get(key) else {})}
             for index, (key, title) in enumerate(rows, 1)]
+
+
+def project_descriptions(config):
+    """Project id -> one-line description from the voice briefing (refreshed every 10 minutes), if present."""
+    path = Path(config.get('VOICE_BRIEFING_JSON', str(Path.home() / '.hermes-main/profiles/voice/briefing/briefing.json')))
+    try:
+        rows = json.loads(path.read_text()).get('projects', [])
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {row['id']: row['about'][:90] for row in rows
+            if isinstance(row, dict) and isinstance(row.get('id'), str) and isinstance(row.get('about'), str) and row['about']}
 
 
 def interpret_handoff(value, project_options, pending):
