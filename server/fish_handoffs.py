@@ -94,7 +94,7 @@ def projects(config):
 
 def project_descriptions(config):
     """Project id -> one-line description from the voice briefing (refreshed every 10 minutes), if present."""
-    path = Path(config.get('VOICE_BRIEFING_JSON', str(Path.home() / '.hermes-main/profiles/voice/briefing/briefing.json')))
+    path = Path(config.get('VOICE_BRIEFING_JSON', str(Path.home() / '.hermes/profiles/voice/briefing/briefing.json')))
     try:
         rows = json.loads(path.read_text()).get('projects', [])
     except (OSError, ValueError, AttributeError):
