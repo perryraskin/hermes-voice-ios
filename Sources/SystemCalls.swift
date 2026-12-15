@@ -35,21 +35,53 @@ import AVFoundation
     // intent stays alive until audio is flowing, so iOS keeps the session.
     func toggleFromIntent() async throws {
         let session=SharedRuntime.session
-        if callID != nil || session.active || session.state == .connecting { end();return }
+        if callID != nil || session.active || session.state == .connecting {
+            session.startup.finish("cancelled")
+            end()
+            return
+        }
+        session.startup.begin(.intent)
+        defer {
+            session.startup.finish("failed")
+            session.startup.flush(session)
+        }
         VoiceLiveActivity.shared.allowBackgroundStart()
         defer { VoiceLiveActivity.shared.endBackgroundStart() }
-        session.save()
-        guard session.error.isEmpty else { throw HermesStartError(message:session.error) }
         session.prepareActivity()
+        session.startup.mark(.activity)
         try VoiceLiveActivity.shared.requestForIntent(session)
-        await session.start()
-        let deadline=Date().addingTimeInterval(12)
-        while session.active,session.state == .connecting || session.state == .ready,Date() < deadline {
-            try? await Task.sleep(for:.milliseconds(100))
-        }
+        try await startAudio(session)
         await VoiceLiveActivity.shared.settled()
-        guard session.active else {
-            throw HermesStartError(message:session.error.isEmpty ? "Hermes could not start. Open Hermes to check your connection." : session.error)
+    }
+
+    func retryAudioOnScreen() async throws {
+        let session = SharedRuntime.session
+        guard callID == nil, !session.active, session.state != .connecting else { return }
+        session.startup.begin(.retry)
+        defer {
+            session.startup.finish("failed")
+            session.startup.flush(session)
+        }
+        try await startAudio(session)
+    }
+
+    private func startAudio(_ session: VoiceSession) async throws {
+        await session.start(fromIntent: true)
+        let deadline = ContinuousClock.now + .seconds(12)
+        while session.active && !session.microphoneReady && ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(100)) }
+            catch {
+                session.startup.finish("cancelled")
+                session.end()
+                throw error
+            }
+        }
+        guard session.active && session.microphoneReady else {
+            if session.active {
+                session.startup.mark(.timeout)
+                session.end()
+            }
+            throw HermesStartError(message: session.error.isEmpty ? "Hermes could not start audio. Open Hermes and try again." : session.error, retryOnScreen: session.startup.canRetry)
         }
     }
     func end() {

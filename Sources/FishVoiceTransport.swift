@@ -105,6 +105,7 @@ struct FishLightDelivery {
         try await room.connect(url:token.livekit_url,token:token.token)
         guard !closed else { await room.disconnect();return }
         connectionReady=true
+        session?.startup.mark(.microphone)
         watchResults(token)
         if systemManaged { session?.onReady?() }
         if !systemManaged || session?.audioActivated == true { try activateAudio() }
@@ -131,12 +132,21 @@ struct FishLightDelivery {
         guard connectionReady,!microphoneStarting else { return };microphoneStarting=true
         Task {
             defer { microphoneStarting=false }
-            do {
-                try await room.localParticipant.setMicrophone(enabled:session?.muted != true)
-                guard !closed else { return };session?.state = .listening
-            } catch {
-                guard !closed else { return };session?.end();session?.error="The call microphone could not start. Check the audio route."
+            for delay in [0, 250, 500, 750] {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard !closed else { return }
+                do {
+                    try await room.localParticipant.setMicrophone(enabled: session?.muted != true)
+                    guard !closed else { return }
+                    session?.microphoneStarted()
+                    session?.state = .listening
+                    return
+                } catch {
+                    guard !closed else { return }
+                }
             }
+            session?.end()
+            session?.error = "The microphone could not start. Check the audio route."
         }
     }
     func silenceForNavigation() -> Bool {

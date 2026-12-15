@@ -133,6 +133,14 @@ enum CredentialStore {
     private var receiveTask: Task<Void,Never>?
     private var turn: String?
     private var pendingSends = 0
+    let startup = StartupDiagnostics()
+    private(set) var microphoneReady = false
+    func microphoneStarted() {
+        microphoneReady = true
+        startup.mark(.listening)
+        startup.finish("success")
+        startup.flush(self)
+    }
     private var starting = false
     #if DEBUG
     private var showcaseActive = false
@@ -179,6 +187,7 @@ enum CredentialStore {
         guard !attemptedLaunchConnection, !connected, !checkingConnection, !starting,
               !active, !host.isEmpty, !token.isEmpty else { return }
         attemptedLaunchConnection = true
+        startup.flush(self)
         await testConnection(load: load)
     }
     func testConnection(
@@ -231,13 +240,20 @@ enum CredentialStore {
         return try JSONDecoder().decode([FishVoice].self, from: data)
     }
 
-    func start() async {
+    func start(fromIntent: Bool = false) async {
         guard !active, !starting else { return }
+        if !fromIntent { startup.begin(.connection) }
+        startup.mark(.connection)
+        defer {
+            if !active { startup.finish("failed"); startup.flush(self) }
+        }
         navigation.reset(); navigationAudio.cancel(); navigationSpeech.stop()
         starting=true; defer { starting=false }; let attempt=generation; save(); guard error.isEmpty else { return }
         if activityPrepared { activityPrepared=false } else { activityIdentifier=UUID();activityStartedAt=Date() };state = .connecting; await testConnection(); guard generation == attempt else { return }; guard connected else { state = .failed; return }
+        startup.mark(.permission)
         guard await AVAudioApplication.requestRecordPermission() else { error = "Allow microphone access in iPhone Settings."; state = .failed; return }
         guard generation == attempt else { return }
+        startup.mark(.transport)
         let preference=UserDefaults.standard.string(forKey:VoiceProvider.preferenceKey)
         let available=attentionCallID == nil ? availableProviders : availableProviders.subtracting([.gptLive])
         if attentionCallID == nil, preference == VoiceProvider.gptLive.rawValue, !available.contains(.gptLive) {
@@ -304,7 +320,9 @@ enum CredentialStore {
     func beginCaptureIfReady() throws {
         if let fishTransport { try fishTransport.activateAudio();return }
         guard recognitionReady,(!systemManagedAudio || audioActivated) else { return }
+        startup.mark(.microphone)
         if let engine { try engine.start() } else { try capture() }
+        microphoneStarted()
         if pcmPending == 0 { state = .listening };playPCM()
     }
     func suspendSystemAudio() { gptTask.cancel();audioActivated=false;fishTransport?.deactivateAudio();engine?.stop();player?.pause();pcmPlayer?.pause() }
@@ -415,6 +433,7 @@ enum CredentialStore {
         completion?(true) }
     func pause() { guard active else { return }; end(); state = .paused }
     func end(preserveNavigation: Bool = false) {
+        microphoneReady = false
         if !preserveNavigation { navigation.reset(); navigationAudio.cancel() }; navigationSpeech.stop()
         #if DEBUG
         showcaseActive=false

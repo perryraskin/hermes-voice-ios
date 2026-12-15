@@ -7,6 +7,7 @@ import returns
 import fish_trial
 import gpt_live
 import voice_tasks
+import startup
 import logging
 from logging.handlers import RotatingFileHandler
 from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
@@ -241,6 +242,7 @@ def create_app(config=None):
         handler=RotatingFileHandler(directory/'requests.log',maxBytes=262144,backupCount=1);handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'));log.addHandler(handler);log.setLevel(logging.INFO);log.propagate=False
     app['request_log']=log
     app.router.add_get('/health',health)
+    app.router.add_post("/v1/startup", startup.receive)
     attention.install(app,app['config'])
     fish_trial.install(app,app['config'])
     returns.install(app,app['config'])
