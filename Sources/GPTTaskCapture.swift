@@ -137,6 +137,12 @@ struct GPTTaskProposal: Equatable {
 
     func handle(_ event: WireEvent) {
         switch event.type {
+        case "task_capture.draft" where phase == .idle:
+            voice = true
+            status = ""
+            stopPlayback?()
+            phase = .preparing
+            expire(after: 55)
         case "task_capture.trigger":
             begin(voice: true)
         case "task_capture.ready" where phase == .starting:

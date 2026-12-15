@@ -10,6 +10,7 @@ from fish_events import finalized_speech
 import fish_handoffs
 import quick_voice
 import voice_actions
+import live_context
 import voice_tasks
 from urllib.parse import urlsplit
 from aiohttp import web,ClientError,ClientSession,ClientTimeout
@@ -946,10 +947,12 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 for action in reversed(actions) if action['intent'] in ('weather', 'directions', 'clarify')
             ]
             context['verified_reminder'] = prior
+            live = self.db.execute("SELECT 1 FROM fish_sessions WHERE id=? AND native_id LIKE 'live-%'",
+                                   (sid,)).fetchone()
             question = voice_actions.action_question(context, reminder=reminder_enabled,
                                                      weather=weather_enabled, lights=lights_enabled,
                                                      lights_prompt=LIGHTS_INTENT_PROMPT,
-                                                     handoffs=fish_handoffs.TASK_PROMPT if handoffs else '')
+                                                     handoffs=live_context.ROUTING if live else (fish_handoffs.TASK_PROMPT if handoffs else ''))
         else:
             if handoffs:
                 prompt += '\n'+fish_handoffs.TASK_PROMPT
@@ -967,6 +970,9 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                     intent = fish_handoffs.interpret_handoff(value, project_options, pending_task)
                     if intent['intent'] == 'handoff' and intent['route'] == 't3':
                         intent['project_name'] = project_names.get(intent['project_id'] or voice_tasks.DEFAULT_T3_PROJECT)
+                elif contextual and live and value.get('intent') in ('activity', 'memory', 'draft'):
+                    # Never offer a read or draft as an executable phone action.
+                    intent = {'intent': 'none', 'live_tool': value['intent']}
                 elif contextual:
                     intent = voice_actions.validate_action(
                         value, history[-1]['content'], now=now, options=options, prior=prior,

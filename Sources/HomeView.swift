@@ -38,7 +38,7 @@ struct HomeView: View {
                     }.padding(.top,14).frame(maxWidth:.infinity)
                     Spacer(minLength:35)
                     if session.taskCaptureAvailable {
-                        GPTTaskControls(capture: session.gptTask, muted: session.muted, begin: session.beginGPTTask)
+                        GPTTaskControls(capture: session.gptTask, muted: session.muted)
                             .padding(.top,16)
                     }
                     transcriptPreview.padding(.top,20)
@@ -379,7 +379,6 @@ private struct FishVoicePicker: View {
 private struct GPTTaskControls: View {
     @ObservedObject var capture: GPTTaskCapture
     let muted: Bool
-    let begin: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -398,11 +397,7 @@ private struct GPTTaskControls: View {
             } else {
                 switch capture.phase {
                 case .idle:
-                    Button("Record task", systemImage: "mic", action: begin)
-                        .buttonStyle(.bordered)
-                        .disabled(muted)
-                    Text("You can also say “Start task recording.”")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    EmptyView()
                 case .recording:
                     HStack {
                         Button("Discard", role: .cancel) { capture.cancel() }

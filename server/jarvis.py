@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import logging
 import io
 import time
 import wave
@@ -50,6 +51,7 @@ class Speech:
         self.timer = None
         self.current = None
         self.started = False
+        self.last_input = None
 
     def handoff(self):
         self.switching = True
@@ -63,7 +65,12 @@ class Speech:
         self.pending += delta
         if len(self.pending) > 4000:
             raise ValueError('Caption too long')
-        if re.search(r'[.!?][”"]?\s*$', self.pending) and not re.search(r'\d\.$', self.pending):
+        # Start Jarvis at the first natural clause boundary on longer answers.
+        first_clause = (not self.started and not self.current and self.queue.empty()
+                        and len(self.pending.split()) >= 5
+                        and re.search(r'[,;:—]\s*$', self.pending)
+                        and not re.search(r'\d[,:]\s*$', self.pending))
+        if first_clause or re.search(r'[.!?][”"]?\s*$', self.pending) and not re.search(r'\d\.$', self.pending):
             self.flush()
         else:
             self.timer = asyncio.get_running_loop().call_later(.75, self.flush)
@@ -131,6 +138,10 @@ class Speech:
                 if not chunk:
                     continue
                 count += len(chunk)
+                if self.last_input is not None:
+                    logging.getLogger('hermes.voice.requests').info(
+                        'jarvis last_caption_to_first_pcm_ms=%d', round((time.monotonic()-self.last_input)*1000))
+                    self.last_input = None
                 self.started = True
                 await self.device.send_json({'type': 'pcm_audio',
                                              'audio': base64.b64encode(chunk).decode()})

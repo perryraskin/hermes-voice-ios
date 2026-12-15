@@ -60,6 +60,7 @@ class LiveActions:
         local = timezone(zone)
         if not local:
             raise ValueError('Missing device time zone')
+        self.live_tool = None
         self.trial = trial
         self.sid = secrets.token_urlsafe(32)
         self.device_id = secrets.token_hex(24)
@@ -125,8 +126,9 @@ class LiveActions:
             self.invalidate()
             return ''
         kind = verdict['intent']
+        self.live_tool = verdict.get('live_tool')
         self.trial.report(self.sid, digest, {
-            'pipeline': 'jarvis', 'path': kind,
+            'pipeline': 'jarvis', 'path': self.live_tool or kind,
             'final_ms': round((transcribed-started)*1000),
             'route_ms': round((time.monotonic()-transcribed)*1000)
         })

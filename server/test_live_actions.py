@@ -57,6 +57,15 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.device.send_json.assert_not_awaited()
 
+    async def test_background_request_is_only_a_draft(self):
+        self.heard()
+        with patch('fish_trial.ask_model', return_value='{"intent":"draft"}'):
+            result = await self.actions.handle(self.device, AsyncMock(return_value='Research phone latency'))
+        self.assertIsNone(result)
+        self.assertEqual(self.actions.live_tool, 'draft')
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
     async def test_verified_navigation_and_session_revocation(self):
         self.heard()
         text = 'Could you find a way to the aquarium?'
@@ -148,3 +157,40 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual(ack.status, 204)
                     prompt = await self.client.post('/v1/live/navigation', headers=self.auth, json=body)
                     self.assertEqual((await prompt.read())[:4], b'RIFF')
+
+    async def test_read_only_delegation_returns_snapshot_without_hermes_reply(self):
+        result = asyncio.get_running_loop().create_future()
+
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            for _ in range(2):
+                await socket.receive_json()
+            await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 120,
+                                    'delta': 'What did we do?'})
+            await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
+                                    'delegation': {'id': 'd', 'target': 'client'}})
+            result.set_result(await socket.receive_json())
+            await socket.receive()
+            return socket
+
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(gpt_live, 'transcribe', return_value='What did we do in T3?'), \
+                 patch('fish_trial.ask_model', return_value='{"intent":"activity"}'), \
+                 patch('live_context.lookup', return_value={'title': 'Test project'}) as lookup, \
+                 patch.object(gpt_live, 'hermes_reply') as hermes:
+                path = '/v1/live/stream?voice=jarvis&actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth) as socket:
+                    await socket.receive_json()
+                    for i, data in enumerate((VOICE, QUIET), 1):
+                        await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
+                    reply = await asyncio.wait_for(result, 2)
+                    self.assertEqual(reply['delegation_id'], 'd')
+                    self.assertIn('Test project', reply['content'])
+                    self.assertEqual(lookup.call_args.args[0], 'activity')
+                    hermes.assert_not_awaited()

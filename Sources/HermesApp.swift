@@ -309,7 +309,7 @@ enum CredentialStore {
                     URLQueryItem(name: "actions", value: "2"),
                     URLQueryItem(name: "timezone", value: TimeZone.autoupdatingCurrent.identifier)
                 ])
-            }; if usingGPTLive && gptCapability { u.queryItems?.append(URLQueryItem(name:"task_capture",value:"2")) }; if let attentionCallID { u.queryItems?.append(URLQueryItem(name:"call_id",value:attentionCallID)) }; var r = URLRequest(url:u.url!); r.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization"); let ws = URLSession.shared.webSocketTask(with:r); socket = ws; ws.resume(); generation = UUID(); let epoch = generation; entries = []; muted = false
+            }; if usingGPTLive && gptCapability { u.queryItems?.append(URLQueryItem(name:"task_capture",value:"2")); u.queryItems?.append(URLQueryItem(name:"spoken_draft",value:"1")) }; if let attentionCallID { u.queryItems?.append(URLQueryItem(name:"call_id",value:attentionCallID)) }; var r = URLRequest(url:u.url!); r.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization"); let ws = URLSession.shared.webSocketTask(with:r); socket = ws; ws.resume(); generation = UUID(); let epoch = generation; entries = []; muted = false
             receiveTask = Task { do { while !Task.isCancelled { let msg = try await ws.receive(); guard self.generation == epoch else { return }; if case .string(let str) = msg { do {
                 try self.handle(JSONDecoder().decode(WireEvent.self,from:Data(str.utf8)))
             } catch is DecodingError where self.usingGPTLive {
@@ -361,6 +361,10 @@ enum CredentialStore {
     default:
         if taskCaptureAvailable && e.type.hasPrefix("task_capture.") {
             if e.type == "task_capture.trigger" && (muted || pcmPending != 0 || !(engine?.isRunning ?? false)) { return }
+            if e.type == "task_capture.draft" && (muted || !(engine?.isRunning ?? false)) {
+                sendGPT(["type": "task_capture.cancel"])
+                return
+            }
             gptTask.handle(e)
         }
     } }
@@ -443,11 +447,6 @@ enum CredentialStore {
         }; try engine.start()
     }
     func send(_ value:[String:String]) { guard let socket,let data=try? JSONSerialization.data(withJSONObject:value),let str=String(data:data,encoding:.utf8) else { return }; guard pendingSends < 8 || value["type"] != "audio" else { return }; pendingSends += 1; let epoch = generation; socket.send(.string(str)) { [weak self] _ in Task { @MainActor in guard let self, self.generation == epoch else { return }; self.pendingSends = max(0,self.pendingSends-1) } } }
-    func beginGPTTask() {
-        guard taskCaptureAvailable, !muted, engine?.isRunning == true else { return }
-        gptTask.begin(voice: false)
-    }
-
     private func sendGPT(_ value: [String: Any]) {
         guard let socket, let data = try? JSONSerialization.data(withJSONObject: value),
               let message = String(data: data, encoding: .utf8) else { return }
