@@ -4,11 +4,13 @@ A minimal native iPhone and CarPlay voice client for a dedicated [Hermes Agent](
 
 ## GPT Live with Jarvis
 
-Choose **Settings → Voice engine → GPT Live · Jarvis** on iPhone. The private host needs GPT Live, the existing Fish agent and a configured `FISH_VOICE_ID` for Jarvis. The default remains Fish Audio. The Watch uses Fish when the phone selects Jarvis. Incoming calls keep their existing routing.
+Choose **Settings → Voice engine → GPT Live · Jarvis** on iPhone. The private host needs GPT Live, the existing Fish agent and a configured `FISH_VOICE_ID` for Jarvis. New setups default to Jarvis. Existing engine choices are preserved. Update the private host and app together. The Watch uses Fish when the phone selects Jarvis. Incoming calls keep their existing routing.
 
 OpenAI receives live microphone audio. The host discards Meridian audio and streams assistant caption text to Fish Audio for speech synthesis. Fish returns 24 kHz PCM for playback and lip sync. This uses both services and adds synthesis time. Interrupting with new speech stops queued Jarvis playback once Live reports your words.
 
-For directions, local weather, reminders or lights, tap **Maps & actions** during a Jarvis conversation. A recognized spoken request can also switch engines hands-free. Repeat the full request once Fish is listening. This starts a fresh session and clears the previous transcript. No destination, reminder or device operation is authorized by partial captions. Fish keeps its existing permission, confirmation and capability checks. If the switch is missed, use the button when safe or select Fish before driving. The next manual conversation uses your saved engine again.
+Ask for directions, weather, reminders or home lighting in the same conversation. The phone keeps the Live microphone and transcript. For delegated requests and follow-ups the host submits a bounded recording to OpenAI for final transcription. A missing audio packet, incomplete turn or stale verdict blocks execution. Partial captions cannot authorize an action. The phone checks the current final turn and acknowledges the host verdict before acting. Jarvis reads verified results. When Maps takes over, the voice session ends as before. A short navigation prompt uses system speech if Fish is unavailable.
+
+Before driving, allow location while using Hermes for directions and local weather. Choose **Allow Reminders access** in Hermes Settings for Apple Reminders. Home lighting requires the existing host integration and a valid live inventory. You can still ask for weather in a named city without local location access. Task assignment keeps its separate recording and approval controls.
 
 ## Speaking avatar experiment
 

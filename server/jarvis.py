@@ -2,9 +2,12 @@
 import asyncio
 import base64
 import json
+import io
+import time
+import wave
 import re
 
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientError, ClientTimeout, ClientSession, web
 
 from fish_trial import ask_model
 
@@ -114,13 +117,8 @@ class Speech:
         await self.device.send_json({'type': 'fish_actions'})
 
     async def speak(self, text):
-        headers = {'Authorization': 'Bearer ' + self.config['FISH_API_KEY'], 'model': 's3-pro'}
-        body = dict(text=text, reference_id=self.config['FISH_VOICE_ID'],
-                    format='pcm', sample_rate=24000, latency='low')
-        async with self.http.post(TTS_URL, headers=headers, json=body, allow_redirects=False,
-                                  timeout=ClientTimeout(total=25, sock_read=8)) as response:
-            if response.status != 200 or response.content_type in ('application/json', 'text/html'):
-                raise ValueError('Fish speech unavailable')
+        async with request_audio(self.http, self.config, text) as response:
+            verify_audio(response)
             await self.device.send_json({'type': 'live_assistant_caption', 'text': text + ' '})
             remainder = b''
             count = 0
@@ -140,3 +138,46 @@ class Speech:
             if not count or remainder:
                 raise ValueError('Invalid Fish audio')
             return max(0, finish - loop.time())
+
+
+def request_audio(http, config, text):
+    headers = {'Authorization': 'Bearer ' + config['FISH_API_KEY'], 'model': 's3-pro'}
+    body = dict(text=text, reference_id=config['FISH_VOICE_ID'],
+                format='pcm', sample_rate=24000, latency='low')
+    return http.post(TTS_URL, headers=headers, json=body, allow_redirects=False,
+                     timeout=ClientTimeout(total=25, sock_read=8))
+
+
+def verify_audio(response):
+    if response.status != 200 or response.content_type in ('application/json', 'text/html'):
+        raise ValueError('Fish speech unavailable')
+
+
+async def navigation_prompt(request):
+    # The final Maps receipt arrives after the conversation socket has closed.
+    data = await request.json()
+    digest = data.get('id') if isinstance(data, dict) else None
+    text = data.get('text') if isinstance(data, dict) else None
+    if (not isinstance(text, str) or not 0 < len(text) <= 750 or
+            not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)):
+        raise web.HTTPBadRequest()
+    accepted = request.app['fish_trial'].db.execute(
+        "SELECT 1 FROM fish_navigation n JOIN fish_sessions s ON n.session=s.id "
+        "WHERE n.digest=? AND n.state='delivered' AND s.native_id LIKE 'live-%' "
+        "AND json_extract(n.intent,'$.intent') IN ('directions','choice','cancel') "
+        "AND n.created>?", (digest, time.time()-90)).fetchone()
+    if not accepted:
+        raise web.HTTPGone()
+    try:
+        async with ClientSession() as http, request_audio(http, request.app['config'], text) as response:
+            verify_audio(response)
+            pcm = await response.read()
+            if not pcm or len(pcm) % 2:
+                raise ValueError('Incomplete audio')
+    except (ClientError, asyncio.TimeoutError, ValueError):
+        raise web.HTTPBadGateway()
+    audio = io.BytesIO()
+    with wave.open(audio, 'wb') as out:
+        out.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        out.writeframes(pcm)
+    return web.Response(body=audio.getvalue(), content_type='audio/wav', headers={'Cache-Control': 'no-store'})

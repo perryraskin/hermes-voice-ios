@@ -1,0 +1,150 @@
+import asyncio
+import base64
+import json
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase, TestServer
+
+import gpt_live
+import jarvis
+from app import create_app
+from fish_trial import FishTrial
+from live_actions import LiveActions
+
+VOICE = b'\x00\x04' * 4800
+QUIET = bytes(28000)
+
+
+class ActionTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.trial = FishTrial({'FISH_TRIAL_DB': ':memory:'})
+        self.addCleanup(self.trial.db.close)
+        self.actions = LiveActions(self.trial, 'America/New_York')
+        self.addCleanup(self.actions.close)
+        self.device = AsyncMock()
+        self.recording = self.actions.recording
+
+    def heard(self):
+        self.recording.append(VOICE, 1)
+        self.recording.append(QUIET, 2)
+
+    async def test_gap_cannot_become_an_action(self):
+        self.recording.append(VOICE, 1)
+        self.recording.append(QUIET, 3)
+        finalize = AsyncMock()
+        self.assertIn('verify', await self.actions.handle(self.device, finalize))
+        finalize.assert_not_awaited()
+        self.device.send_json.assert_not_awaited()
+
+    async def test_voice_during_finalization_invalidates_turn(self):
+        self.heard()
+
+        async def finalize(pcm):
+            self.recording.append(VOICE, 3)
+            return 'Get directions to the museum'
+
+        self.assertEqual(await self.actions.handle(self.device, finalize), '')
+        self.device.send_json.assert_not_awaited()
+
+    async def test_correction_reaches_router_intact(self):
+        self.heard()
+        text = 'Remind me to exercise. Actually, cancel that.'
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}') as model:
+            result = await self.actions.handle(self.device, AsyncMock(return_value=text))
+            self.assertIn(text, model.await_args.args[2])
+        self.assertIsNone(result)
+        self.device.send_json.assert_not_awaited()
+
+    async def test_verified_navigation_and_session_revocation(self):
+        self.heard()
+        text = 'Could you find a way to the aquarium?'
+        async def accept(event):
+            self.assertEqual(event['type'], 'action.final')
+            self.assertEqual(event['text'], text)
+            offer = self.trial.offered_phone_verdict(self.actions.sid)
+            self.assertEqual(offer['owner_turn'], text)
+            self.assertTrue(self.trial.acknowledge_navigation(self.actions.sid, event['id']))
+
+        self.device.send_json.side_effect = accept
+        with patch('fish_trial.ask_model', return_value=json.dumps({'intent':'directions','destination':'aquarium'})):
+            self.assertEqual(await self.actions.handle(self.device, AsyncMock(return_value=text)), '')
+        self.device.send_json.assert_awaited_once()
+        self.actions.close()
+        self.assertFalse(self.trial.acknowledge_navigation(self.actions.sid, self.device.send_json.await_args.args[0]['id']))
+
+    async def test_superseded_write_is_not_offered(self):
+        self.heard()
+        new_turn = asyncio.Event()
+        async def classify(*args):
+            self.actions.invalidate()
+            new_turn.set()
+            return '{"intent":"reminder","title":"walk the dog","due":null}'
+
+        with patch('fish_trial.ask_model', side_effect=classify):
+            await self.actions.handle(self.device, AsyncMock(return_value='Remind me to walk the dog'))
+        self.assertTrue(new_turn.is_set())
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
+
+class LiveProtocolTests(AioHTTPTestCase):
+    auth = {'Authorization': 'Bearer device'}
+
+    async def get_application(self):
+        return create_app(dict(DEVICE_TOKEN='device', OPENAI_API_KEY='project', HERMES_KEY='hermes',
+                               HERMES_URL='http://unused', FISH_API_KEY='fish', FISH_AGENT_ID='agent',
+                               FISH_VOICE_ID='jarvis', FISH_CALLBACK_KEY='callback',
+                               ATTENTION_DB=':memory:', FISH_TRIAL_DB=':memory:'))
+
+    async def test_delegation_routes_final_audio_once_and_speaks_authorized_prompt(self):
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            for _ in range(2):
+                await socket.receive_json()
+            await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 120,
+                                    'delta': 'Take me to the wrong place'})
+            for _ in range(2):
+                await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
+                                        'delegation': {'id': 'd', 'target': 'client'}})
+            await socket.send_json({'type': 'session.output_transcript.delta', 'delta': 'Done!', 'end_ms': 200})
+            await socket.receive()
+            return socket
+
+        async def tts(request):
+            self.assertEqual((await request.json())['text'], 'Which place?')
+            return web.Response(body=VOICE)
+
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        mock.router.add_post('/tts', tts)
+        text = 'Take me to the aquarium.'
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(jarvis, 'TTS_URL', str(server.make_url('/tts'))), \
+                 patch.object(gpt_live, 'transcribe', return_value=text) as final, \
+                 patch('fish_trial.ask_model', return_value='{"intent":"directions","destination":"aquarium"}'):
+                path = '/v1/live/stream?voice=jarvis&actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth) as socket:
+                    session = (await socket.receive_json(timeout=2))['id']
+                    route = '/v1/fish/sessions/' + session
+                    for i, data in enumerate((VOICE, QUIET), 1):
+                        await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
+                    self.assertEqual((await socket.receive_json(timeout=2))['type'], 'live_user_caption')
+                    offer = await socket.receive_json(timeout=2)
+                    self.assertEqual((offer['type'], offer['text']), ('action.final', text))
+                    final.assert_awaited_once()
+                    self.assertEqual(final.await_args.args[2], VOICE + QUIET)
+                    results = await (await self.client.get(route+'/results', headers=self.auth)).json()
+                    self.assertEqual(results['navigation'][0]['destination'], 'aquarium')
+                    body = {'id': offer['id'], 'text': 'Which place?'}
+                    denied = await self.client.post('/v1/live/navigation', headers=self.auth, json=body)
+                    self.assertEqual(denied.status, 410)
+                    ack = await self.client.post(route+'/navigation/ack', headers=self.auth, json={'id':offer['id']})
+                    self.assertEqual(ack.status, 204)
+                    prompt = await self.client.post('/v1/live/navigation', headers=self.auth, json=body)
+                    self.assertEqual((await prompt.read())[:4], b'RIFF')

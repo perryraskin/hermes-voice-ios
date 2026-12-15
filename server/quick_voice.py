@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientSession, ClientTimeout
 import voice_tasks
 
 DRAFT = """You are Hermes. Reply in one short spoken sentence, addressing Perry as sir

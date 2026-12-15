@@ -74,6 +74,42 @@ struct FishLightDelivery {
     private let systemManaged:Bool
     init(session:VoiceSession,host:URL,credential:String) { self.session=session;self.host=host;self.credential=credential;self.systemManaged=session.systemManagedAudio;super.init() }
 
+    // Reuse only the authenticated action handlers. The lazy LiveKit room
+    // stays uninitialized and the Live socket retains microphone ownership.
+    private var actionsOnly = false
+    func attachActions(id: String) {
+        actionsOnly = true
+        token = FishSessionToken(session_id: id, transport: "actions", livekit_url: "", token: "",
+                                 navigation_version: 2, navigation_candidates: 50, weather_version: 2,
+                                 reminder_version: 2, lights_version: 2)
+    }
+
+    func invalidateAction() {
+        guard actionsOnly else { return }
+        weatherFinal = WeatherFinalTurn()
+        resultTask?.cancel()
+        cancelWeather()
+    }
+
+    func receiveAction(id: String, text: String) {
+        guard actionsOnly, !closed, let token else { return }
+        invalidateAction()
+        guard weatherFinal.receive(id: id, text: text, isFinal: true, isOwner: true) else { return }
+        resultTask = Task {
+            var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/results"))
+            request.timeoutInterval = 5
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            guard let (data, response) = try? await PrivateHTTP.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200, !Task.isCancelled, !closed,
+                  let results = try? JSONDecoder().decode(DeferredResults.self, from: data) else { return }
+            await receiveNavigation((results.navigation ?? []).filter { $0.id == id })
+            guard !closed, !Task.isCancelled else { return }
+            receiveWeather(results.weather.filter { $0.id == id }, token: token)
+            receiveReminders(results.reminders.filter { $0.id == id }, token: token)
+            receiveLights(results.lights.filter { $0.id == id }, token: token)
+        }
+    }
+
     func start() async throws {
         Self.currentAudioOwner=audioOwner
         try Self.configureAudio(systemManaged:systemManaged,active:session?.audioActivated == true)
@@ -168,6 +204,7 @@ struct FishLightDelivery {
     }
     func silenceForNavigation() -> Bool {
         guard !closed else { return false }
+        if actionsOnly { navigationSilenced = true; return true }
         do {
             try AudioManager.shared.setEngineAvailability(.none)
             navigationSilenced=true
@@ -176,6 +213,7 @@ struct FishLightDelivery {
     }
     func resumeAfterNavigation() {
         guard navigationSilenced, !closed else { return }
+        if actionsOnly { navigationSilenced = false; session?.state = .listening; return }
         do {
             try Self.configureAudio(systemManaged:systemManaged,active:session?.audioActivated == true)
             navigationSilenced=false
@@ -188,6 +226,7 @@ struct FishLightDelivery {
         cancelWeather()
         reminderTask?.cancel()
         lightsTask?.cancel()
+        if actionsOnly { return }
         await NavigationAudioCoordinator.teardown(disconnect: { await self.room.disconnect() }, quiesce: {
             if Self.currentAudioOwner==self.audioOwner {
                 Self.currentAudioOwner=nil
@@ -529,6 +568,7 @@ struct FishLightDelivery {
         cancelWeather()
         reminderTask?.cancel()
         lightsTask?.cancel()
+        if actionsOnly { return }
         let token=self.token
         Task {
             try? await room.localParticipant.publish(data:Data("{\"type\":\"user.hangup\"}".utf8),options:DataPublishOptions(topic:"client-event",reliable:true))

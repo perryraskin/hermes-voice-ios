@@ -17,6 +17,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, WSMsgTy
 
 import voice_tasks
 import jarvis
+from live_actions import LiveActions
 
 
 LIVE_URL = 'wss://api.openai.com/v1/live/sessions'
@@ -278,7 +279,9 @@ class Recording:
     frames: int = 0
 
 
-async def relay(device, upstream, http, config, assignment_jobs, *, capture_enabled=False, use_jarvis=False):
+async def relay(device, upstream, http, config, assignment_jobs, *, capture_enabled=False, use_jarvis=False, actions=None):
+    owner_speaking = False
+    processing_action = False
     speech = jarvis.Speech(device, http, config) if use_jarvis else None
     session_id = 'voice-' + str(uuid.uuid4())
     history = deque(maxlen=240)
@@ -477,12 +480,18 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             kind = event['type']
             if kind in ('mute', 'unmute'):
                 muted = kind == 'mute'
+                if actions:
+                    actions.recording.reset()
+                    actions.invalidate()
                 if muted:
                     capture, preview, confirmation_proof = None, None, None
                     capture_version += 1
                 await upstream.send_json({'type': 'session.input_audio.' + kind})
             elif kind == 'audio' and not muted and capture is None and preview is None:
-                if decode_pcm(event.get('audio')):
+                pcm = decode_pcm(event.get('audio'))
+                if pcm:
+                    if actions:
+                        actions.recording.append(pcm, event.get('sequence'))
                     await upstream.send_json({'type': 'session.input_audio.append', 'audio': event['audio']})
             elif kind.startswith('task_capture.'):
                 if not capture_enabled:
@@ -495,6 +504,9 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     if busy() or muted or capture or preview or mode not in ('voice', 'manual'):
                         await discard_capture()
                         continue
+                    if actions:
+                        actions.invalidate()
+                        actions.recording.reset()
                     capture_version += 1
                     capture_reference = reference_turns(context_history)
                     if speech:
@@ -546,7 +558,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     await discard_capture()
 
     async def receive_live():
-        nonlocal last_delegated, job, job_is_assignment, last_wake
+        nonlocal last_delegated, job, job_is_assignment, last_wake, owner_speaking, processing_action
         async for message in upstream:
             if message.type != WSMsgType.TEXT:
                 continue
@@ -571,8 +583,23 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 if capture is None and preview is None:
                     if speech:
                         if role == 'assistant':
+                            if actions and owner_speaking and not processing_action:
+                                if actions.followup_until > time.monotonic() and not busy() and not muted:
+                                    processing_action = True
+                                    speech.allowed.clear()
+                                    job = asyncio.create_task(route(None, '', '', 0, end))
+                                    job_is_assignment = False
+                                    last_delegated = end
+                                else:
+                                    actions.recording.reset()
+                            owner_speaking = False
                             speech.append(delta)
                         elif delta.strip():
+                            if actions:
+                                if not owner_speaking and processing_action:
+                                    actions.recording.reset()
+                                    actions.invalidate()
+                                owner_speaking = True
                             await speech.interrupt()
                     context_history.append((role, start, end, delta))
                     if role == 'user' and capture_enabled and not busy():
@@ -614,6 +641,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 if not whole:
                     context += ' The question may be incomplete. Ask for clarification if needed.'
                 if speech:
+                    processing_action = actions is not None
                     speech.allowed.clear()
                 job = asyncio.create_task(route(delegation_id, context, transcript, previous, cutoff))
                 job_is_assignment = False
@@ -623,7 +651,25 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 return
 
     async def route(identifier, context, transcript, previous, cutoff):
-        if speech:
+        nonlocal processing_action, owner_speaking
+        if actions:
+            try:
+                answer = await actions.handle(device, lambda pcm: transcribe(http, config, pcm))
+                if answer is not None:
+                    await speech.interrupt()
+                    speech.switching = True
+                    if answer and not muted:
+                        speech.queue.put_nowait(answer)
+                        actions.history.append({'role': 'assistant', 'content': answer})
+                    return
+                if identifier is None:
+                    return
+            finally:
+                processing_action = False
+                owner_speaking = False
+                actions.recording.reset()
+                speech.allowed.set()
+        elif speech:
             try:
                 await asyncio.sleep(.25)
                 # Exclude the reply that Live may already have started.
@@ -686,7 +732,16 @@ async def stream(request):
     use_jarvis = request.query.get('voice') == 'jarvis'
     if use_jarvis and not (jarvis.configured(config) and request.app['fish_trial'].ready):
         raise web.HTTPServiceUnavailable(text='Jarvis is unavailable')
+    direct = use_jarvis and request.query.get('actions') == '2'
+    actions = None
     instructions = INSTRUCTIONS + (jarvis.INSTRUCTIONS if use_jarvis else NAVIGATION_NOTICE)
+    if direct:
+        instructions = INSTRUCTIONS + (
+            'For driving directions, weather, Apple Reminders, lights and follow-up answers, '
+            'always delegate immediately to the client, even for short requests. These requests '
+            'are handled by the phone. Wait silently for the phone. Do not suggest switching '
+            'engines or using buttons. Never assert success without a verified receipt.'
+        )
     capture_enabled = request.query.get('task_capture') == '2' and task_capture_enabled(config)
     device = web.WebSocketResponse(max_msg_size=256 * 1024, heartbeat=20)
     await device.prepare(request)
@@ -705,15 +760,20 @@ async def stream(request):
                                 'delegation': {'type': 'client'}},
                 })
                 await asyncio.wait_for(wait_until_started(upstream), timeout=10)
-                await device.send_json({'type': 'ready', **({'jarvis': True} if use_jarvis else {}),
+                if direct:
+                    actions = LiveActions(request.app['fish_trial'], request.query.get('timezone'))
+                await device.send_json({'type': 'ready', **({'id': actions.device_id} if actions else {}),
+                                        **({'jarvis': True} if use_jarvis else {}),
                                         **({'taskCapture': True} if capture_enabled else {})})
                 await asyncio.wait_for(relay(device, upstream, http, config,
                                              request.app['gpt_live_assignment_jobs'], capture_enabled=capture_enabled,
-                                             use_jarvis=use_jarvis),
+                                             use_jarvis=use_jarvis, actions=actions),
                                        timeout=SESSION_SECONDS)
     except (ClientError, asyncio.TimeoutError, ValueError, binascii.Error, KeyError, TypeError):
         if not device.closed:
             await device.send_json({'type': 'error', 'text': 'GPT Live connection ended or could not start.'})
     finally:
+        if actions:
+            actions.close()
         await device.close()
     return device

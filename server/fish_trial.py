@@ -995,7 +995,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if lights_enabled or contextual:
             # The catalog read and longer model budget share Fish's callback deadline.
             deadline = min(deadline, arrived + (8.75 if contextual else 9))
-        self.db.execute('UPDATE fish_navigation SET intent=?,state=?,deadline=? WHERE session=? AND digest=?',
+        self.db.execute("UPDATE fish_navigation SET intent=?,state=?,deadline=? WHERE session=? AND digest=? AND state='pending'",
                         (json.dumps(intent), state, deadline, sid, digest))
         self.db.commit()
         return intent
