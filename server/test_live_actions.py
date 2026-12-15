@@ -4,7 +4,7 @@ import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
-from aiohttp import web
+from aiohttp import ClientConnectionError, web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 import gpt_live
@@ -36,6 +36,26 @@ class ActionTests(IsolatedAsyncioTestCase):
         finalize = AsyncMock()
         self.assertIn('verify', await self.actions.handle(self.device, finalize))
         finalize.assert_not_awaited()
+        self.device.send_json.assert_not_awaited()
+
+    async def test_transient_failure_retries_only_transcription(self):
+        self.heard()
+        finalize = AsyncMock(side_effect=[ClientConnectionError('private detail'), 'What is new?'])
+        with self.assertLogs('hermes.voice.requests') as logs, \
+             patch('fish_trial.ask_model', return_value='{"intent":"none"}') as model:
+            self.assertIsNone(await self.actions.handle(self.device, finalize))
+        self.assertEqual(finalize.await_count, 2)
+        model.assert_awaited_once()
+        self.assertNotIn('private detail', str(logs.output))
+        self.assertIn('stage=transcription', str(logs.output))
+
+    async def test_bad_transcript_never_reaches_router(self):
+        self.heard()
+        finalize = AsyncMock(side_effect=ValueError('invalid text'))
+        with patch('fish_trial.ask_model') as model:
+            self.assertIn('transcribe', await self.actions.handle(self.device, finalize))
+        finalize.assert_awaited_once()
+        model.assert_not_awaited()
         self.device.send_json.assert_not_awaited()
 
     async def test_voice_during_finalization_invalidates_turn(self):

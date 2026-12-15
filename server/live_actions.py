@@ -1,13 +1,17 @@
 """Finalized GPT Live microphone turns for the authenticated iPhone action handlers."""
 import asyncio
+import logging
 import secrets
 import time
 from array import array
 from collections import deque
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
 from voice_actions import timezone
+
+
+LOG = logging.getLogger('hermes.voice.requests')
 
 
 class Recording:
@@ -22,11 +26,13 @@ class Recording:
         self.quiet = 0
         self.voiced = 0
         self.invalid = False
+        self.failure = None
         self.revision += 1
 
     def append(self, pcm, sequence):
         if type(sequence) is not int or sequence != self.sequence + 1:
             self.invalid = True
+            self.failure = 'sequence_gap'
             self.revision += 1
         self.sequence = sequence if type(sequence) is int else 0
         if self.invalid:
@@ -43,6 +49,7 @@ class Recording:
             del self.pcm[:-24000]
         elif len(self.pcm) > 30*48000:
             self.invalid = True
+            self.failure = 'too_long'
             self.revision += 1
 
     async def finish(self):
@@ -52,6 +59,7 @@ class Recording:
             if self.quiet >= 26400 and self.voiced >= 4800:
                 return bytes(self.pcm), self.revision
             await asyncio.sleep(.05)
+        self.failure = self.failure or ('too_short' if self.voiced < 4800 else 'no_quiet_end')
         raise ValueError('Incomplete microphone turn')
 
 
@@ -111,9 +119,26 @@ class LiveActions:
         recording = self.recording
         try:
             pcm, revision = await recording.finish()
-            text = await asyncio.wait_for(finalize(pcm), 8)
-        except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError):
-            return "I couldn't verify the full request. Please say it again."
+        except ValueError:
+            LOG.info('live verification failed voice=%s stage=capture reason=%s voiced_ms=%d quiet_ms=%d',
+                     self.pipeline, recording.failure, recording.voiced // 48, recording.quiet // 48)
+            if recording.failure == 'no_quiet_end':
+                return "I couldn't tell where you stopped speaking. Please repeat that and pause at the end."
+            return "I couldn't verify the complete recording. Could you repeat that?"
+        captured = time.monotonic()
+        for attempt in range(2):
+            try:
+                text = await asyncio.wait_for(finalize(pcm), 8 - (time.monotonic() - captured))
+                break
+            except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError, OSError) as error:
+                status = error.status if isinstance(error, ClientResponseError) else None
+                transient = isinstance(error, ClientConnectionError) or status in (500, 502, 503, 504)
+                retry = (attempt == 0 and transient and recording.revision == revision
+                         and time.monotonic() - captured < 4)
+                LOG.info('live verification failed voice=%s stage=transcription error=%s status=%s retry=%s',
+                         self.pipeline, type(error).__name__, status, retry)
+                if not retry:
+                    return "I couldn't transcribe that reliably. Could you repeat it?"
         if revision != recording.revision:
             self.superseded = True
             return ''
@@ -137,6 +162,8 @@ class LiveActions:
         self.search = verdict.get('search', {})
         self.trial.report(self.sid, digest, {
             'pipeline': self.pipeline, 'path': self.live_tool or kind,
+            'capture_ms': round((captured-started)*1000),
+            'transcribe_ms': round((transcribed-captured)*1000),
             'final_ms': round((transcribed-started)*1000),
             'route_ms': round((time.monotonic()-transcribed)*1000)
         })

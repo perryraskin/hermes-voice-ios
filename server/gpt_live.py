@@ -906,7 +906,10 @@ async def stream(request):
                              'navigation prompts and task review. Never answer private questions '
                              'without delegating first, even if the user requests a short answer.')
     if voice:
-        instructions += ' ' + voice['prompt']
+        instructions += (' ' + voice['prompt'] +
+                         ' Speak about 15 percent faster than your usual pace. Keep a lively, connected '
+                         'conversational rhythm with short pauses, clear diction and the same warm tone. '
+                         'Start with the answer and keep everyday replies brief.')
     capture_enabled = request.query.get('task_capture') == '2' and task_capture_enabled(config)
     device = web.WebSocketResponse(max_msg_size=256 * 1024, heartbeat=20)
     await device.prepare(request)
