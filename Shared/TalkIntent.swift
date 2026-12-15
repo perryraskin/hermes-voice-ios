@@ -3,6 +3,7 @@ import Foundation
 
 struct HermesStartError:LocalizedError {
     let message:String
+    var retryOnScreen = false
     var errorDescription:String? { message }
 }
 
@@ -14,11 +15,17 @@ struct HermesStartError:LocalizedError {
 struct StartHermesConversationIntent:AudioRecordingIntent,LiveActivityIntent {
     static var title:LocalizedStringResource="Talk to Hermes"
     static var description=IntentDescription("Start a Hermes voice conversation without opening the app. Run it again to end the conversation.")
-    static var supportedModes:IntentModes { .background }
+    static var supportedModes:IntentModes { [.background, .foreground(.dynamic)] }
     init() {}
     @MainActor func perform() async throws -> IntentResultContainer<Never,Never,Never,Never> {
         #if HERMES_APP
-        try await SystemCalls.shared.toggleFromIntent()
+        do {
+            try await SystemCalls.shared.toggleFromIntent()
+        } catch let failure as HermesStartError where failure.retryOnScreen {
+            do { try await continueInForeground(alwaysConfirm: false) }
+            catch { throw failure }
+            try await SystemCalls.shared.retryAudioOnScreen()
+        }
         return .result()
         #else
         throw HermesStartError(message:"Open Hermes to start a conversation.")

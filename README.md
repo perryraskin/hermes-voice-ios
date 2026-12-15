@@ -156,3 +156,26 @@ For incoming Fish calls, the private host binds the call to its originating T3 t
 Hermes uses Apple’s voice conversation template with prominent Start, Cancel, Mute/Unmute and End actions. Sage animations distinguish connecting, listening, thinking and speaking; muted, paused and unavailable states use clear static symbols. The animation conveys conversation state, not live microphone amplitude. Short prompts match the iPhone experience, and manual conversations stay inside Hermes. Navigation-bar controls remain available for vehicle hardware focus.
 
 CarPlay controls layout and text fitting. iOS 27 adds Hermes’ dark custom background; iOS 26.4–26.x uses the system template background. The full iPhone transcript and SwiftUI layout are not displayed on the vehicle screen. All app and service source changes are committed here; credentials and machine-specific configuration remain private, while specifications and QA records are updated in Markbase alongside releases.
+
+### Voice startup and private diagnostics
+
+Talk to Hermes waits for local microphone activation. Fish retries brief microphone conflicts.
+When microphone startup fails or times out, the intent can continue once on screen.
+A second press still ends the session.
+
+The phone buffers up to 40 startup reports, including a random attempt ID, build, time,
+duration, entry point, last stage and outcome. The paired host accepts only these fields
+at `POST /v1/startup` with device authentication. Uploads retry on launch or another
+attempt. The host deduplicates by ID and prunes records older than 30 days on receipt.
+The payload excludes audio, transcripts, device names and credentials.
+
+Optionally run `python3 scripts/startup_monitor.py` once a minute from a committed checkout.
+It reads `~/.config/hermes-voice/startup.db` and forwards reports to a local Superlog OTLP
+proxy on port 14101. Store the project ingest key in the `key` field of a private
+`~/.config/hermes-voice/superlog-ingest.json` file. Enabling this monitor also enables
+Codex investigations after three failed or interrupted intent starts at the same stage
+on one build in 24 hours. Install and authenticate Codex first. The runner creates an
+isolated source copy under `~/.config/hermes-voice/repairs`, requests a tested patch and
+keeps the report there for review. Failed jobs may retry once after an hour. For edits limited to
+existing Swift source and test files, the monitor also attempts a local Coot build in
+a clean checkout. Review the candidate before publishing or installing it.
