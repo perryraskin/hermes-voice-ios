@@ -34,6 +34,13 @@ struct FishLightDelivery {
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
+    private var portraitTrack: RemoteAudioTrack?
+    private func observePlayback(_ track: RemoteAudioTrack?) {
+        guard track !== portraitTrack, let audio = session?.portraitAudio else { return }
+        portraitTrack?.remove(audioRenderer: audio)
+        portraitTrack = track
+        track?.add(audioRenderer: audio)
+    }
     private lazy var room=Room(delegate:self)
     private weak var session:VoiceSession?
     private let host:URL
@@ -112,6 +119,9 @@ struct FishLightDelivery {
         meter=Timer.scheduledTimer(withTimeInterval:1.0/20,repeats:true) { [weak self] _ in
             Task { @MainActor in
                 guard let self,!self.closed else { return }
+                let track = self.room.remoteParticipants.values.flatMap { $0.audioTracks }
+                    .compactMap { $0.track as? RemoteAudioTrack }.first
+                self.observePlayback(track)
                 self.session?.level=CGFloat(self.room.localParticipant.audioLevel)
                 self.session?.playbackLevel=CGFloat(self.room.remoteParticipants.values.map(\.audioLevel).max() ?? 0)
             }
@@ -167,7 +177,7 @@ struct FishLightDelivery {
     }
     func endForNavigation() async {
         guard !closed else { return }
-        closed=true; resultTask?.cancel(); resultTask=nil; meter?.invalidate(); meter=nil
+        closed=true; resultTask?.cancel(); resultTask=nil; meter?.invalidate(); meter=nil; observePlayback(nil)
         cancelWeather()
         reminderTask?.cancel()
         lightsTask?.cancel()
@@ -494,7 +504,7 @@ struct FishLightDelivery {
         _ = try? await PrivateHTTP.data(for:request)
     }
     func end() {
-        guard !closed else { return };closed=true;resultTask?.cancel();resultTask=nil;meter?.invalidate();meter=nil
+        guard !closed else { return };closed=true;resultTask?.cancel();resultTask=nil;meter?.invalidate();meter=nil;observePlayback(nil)
         cancelWeather()
         reminderTask?.cancel()
         lightsTask?.cancel()

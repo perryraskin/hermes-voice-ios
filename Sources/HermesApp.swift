@@ -98,6 +98,7 @@ enum CredentialStore {
     @Published var error = ""
     @Published var entries: [TranscriptEntry] = []
     @Published var level: CGFloat = 0
+    let portraitAudio = PortraitAudio()
     @Published var playbackLevel: CGFloat = 0
     private var meterTimer: Timer?
     @Published var host = UserDefaults.standard.string(forKey:"host") ?? ""
@@ -339,7 +340,8 @@ enum CredentialStore {
         }
         let epoch = generation
         let output=AVAudioPlayerNode();pcmPlayer=output;engine.attach(output);engine.connect(output,to:engine.mainMixerNode,format:pcmFormat)
-        output.installTap(onBus:0,bufferSize:1024,format:pcmFormat) { [weak self] buffer,_ in
+        output.installTap(onBus:0,bufferSize:1024,format:pcmFormat) { [weak self, portraitAudio] buffer,_ in
+            portraitAudio.render(pcmBuffer: buffer)
             guard let samples=buffer.floatChannelData?[0],buffer.frameLength>0 else { return }
             let count=Int(buffer.frameLength)
             let energy=(0..<count).reduce(0.0) { $0+Double(samples[$1]*samples[$1]) }
