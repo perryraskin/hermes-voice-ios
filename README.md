@@ -236,6 +236,14 @@ can finish within a bounded budget. Missing or rejected drafts use the regular a
 This can add cloud requests even when a draft is discarded. No local inference service
 is used. Existing test builds use this same cloud path after the host update.
 
+Quick replies also selects Fish Transcribe Stream 2 for new contextual manual
+sessions. Turning it off uses the published agent's recognizer. Neither the shared
+agent configuration nor incoming calls are changed. When a verified quick session's
+transcript lookup takes longer than 550 ms, the callback sends one more authenticated
+read and cancels the remaining request after the first response. The same final
+speech and identity checks apply. No actions or model requests are duplicated by
+this read. The timing field `lookup_hedged` indicates whether this happened.
+
 The test app requests timing collection in both modes. Inspect `fish_timing.fields`
 in the trial database or the local Superlog `voice-turn` scope. Compare `path`,
 `draft_ms`, `route_ms`, `bridge_ms` and, when available, `phone_ms`. Drafting and

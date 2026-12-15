@@ -379,6 +379,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                             (navigation_version,weather_version,reminder_version,lights_version,zone.key if zone else None,sid));self.db.commit()
         payload={'agent_id':self.config['FISH_AGENT_ID'],'end_user_id':'hermes-owner','timezone':zone.key if zone else 'America/New_York','record_audio':False,'tool_events':False,'llm_extra_body':{'bridge_session':sid}}
         overrides = {}
+        if not call and navigation_version == 2 and data.get('quick_voice') == '1':
+            overrides['asr'] = {'model': 'fish_audio:transcribe-stream-2'}
         if voice_id is not None:
             overrides['voice_id'] = voice_id
         if context:
@@ -442,6 +444,26 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 return finalized_speech(fish_session, await response.json())
         except (ClientError, asyncio.TimeoutError, ValueError):
             return None
+
+    async def quick_speech(self, fish_session, delay=.55):
+        """Race a second read only on a slow GET. Never race or repeat actions."""
+        first = asyncio.create_task(self.provider_speech(fish_session))
+        tasks = [first]
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=delay)
+            if done:
+                return first.result(), False
+            tasks.append(asyncio.create_task(self.provider_speech(fish_session)))
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # Never substitute a different turn if the first response fails
+            # verification. Both requests use the same authenticated API.
+            winner = tasks[1] if tasks[1] in done else first
+            return winner.result(), True
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def current_owner_turn(self, sid, digest):
         return self.db.execute(
@@ -1105,7 +1127,11 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             return await self.speak(request,result[0])
         started = time.monotonic()
         received = time.time()
-        speech = await self.provider_speech(row[1])
+        mode = self.db.execute('SELECT enabled FROM fish_speed WHERE session=?',(sid,)).fetchone()
+        if mode and mode[0]:
+            speech, hedged = await self.quick_speech(row[1])
+        else:
+            speech, hedged = await self.provider_speech(row[1]), False
         lookup_ms = round(1000*(time.monotonic()-started))
         if speech is None:
             return await self.speak(request, 'I couldn’t verify the last spoken turn. Please try again.')
@@ -1121,8 +1147,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         navigation, call, weather, reminder, lights = self.db.execute(
             'SELECT navigation_version,call_id,weather_version,reminder_version,lights_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
         intent = {'intent': 'none'}
-        mode = self.db.execute('SELECT enabled FROM fish_speed WHERE session=?',(sid,)).fetchone()
-        trace = dict(pipeline='cloud', callback_ms=round(1000*(received-speech.finished_at)), lookup_ms=lookup_ms,
+        trace = dict(pipeline='cloud', lookup_hedged=hedged, callback_ms=round(1000*(received-speech.finished_at)), lookup_ms=lookup_ms,
                      path='standard', enabled=bool(mode and mode[0]))
         if (navigation in (1, 2) or self.handoffs_enabled(sid)) and not call:
             # The contextual app matches every action against its exact latest
