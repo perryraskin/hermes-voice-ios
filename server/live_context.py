@@ -20,7 +20,12 @@ For remembered personal information use {"intent":"memory"} with optional terms 
 relevant facts. Resolve follow-ups from the conversation."""
 
 ROUTING = READ_ROUTING + """
-For requests to assign background work use {"intent":"draft"} to propose work for approval.
+For complex reasoning, planning or a multi-step comparison that needs no external tools use
+{"intent":"analysis"}. For an explicit request to stop that analysis use {"intent":"cancel_analysis"}.
+Use draft for research requiring external tools or an actual assignment, never for pure analysis.
+Only use {"intent":"draft"} to propose work for approval when the user requests external
+execution, a separate deliverable or an assignment. Asking Hermes to think or recommend
+something in this conversation is analysis even when it requires significant effort.
 Never draft for questions, hypotheticals, cancellations, acknowledgements or phone actions.
 Use regular phone intents for supported phone actions. Ordinary conversation uses intent none."""
 

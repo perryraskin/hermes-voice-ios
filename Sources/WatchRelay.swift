@@ -50,7 +50,7 @@ final class WatchRelay: NSObject, WCSessionDelegate {
                         "token": CredentialStore.read(),
                         "watchHost": route["host"] ?? "",
                         "watchToken": route["token"] ?? "",
-                        "provider": selected == VoiceProvider.jarvis.rawValue ? VoiceProvider.fish.rawValue : selected,
+                        "provider": selected == VoiceProvider.jarvis.rawValue ? VoiceProvider.fish.rawValue : (selected == VoiceProvider.alder.rawValue ? VoiceProvider.gptLive.rawValue : selected),
                         "voice": defaults.string(forKey: FishVoice.preferenceKey) ?? ""]
         let session = WCSession.default
         if session.activationState == .activated, session.isWatchAppInstalled,

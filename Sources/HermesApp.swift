@@ -276,11 +276,11 @@ enum CredentialStore {
         guard generation == attempt else { return }
         startup.mark(.transport)
         let preference = UserDefaults.standard.string(forKey:VoiceProvider.preferenceKey)
-        let available=attentionCallID == nil ? availableProviders : availableProviders.subtracting([.gptLive, .jarvis])
+        let available=attentionCallID == nil ? availableProviders : availableProviders.subtracting([.gptLive, .jarvis, .alder])
         if attentionCallID == nil, preference == VoiceProvider.jarvis.rawValue, !available.contains(.jarvis) {
             state = .failed; error = "Jarvis is unavailable on your private host."; return
         }
-        if attentionCallID == nil, preference == VoiceProvider.gptLive.rawValue, !available.contains(.gptLive) {
+        if attentionCallID == nil, let requested = preference.flatMap(VoiceProvider.init(rawValue:)), requested.nativeLive, !available.contains(requested) {
             state = .failed;error="GPT Live is unavailable on your private host. Choose another engine in Settings.";return
         }
         guard let provider=VoiceProvider.resolve(preference:preference,available:available) else {
@@ -296,7 +296,7 @@ enum CredentialStore {
             return
         }
         usingJarvis = provider == .jarvis
-        usingGPTLive = provider == .gptLive || usingJarvis
+        usingGPTLive = provider.nativeLive || usingJarvis
         if usingGPTLive {
             gptTask.send = { [weak self] in self?.sendGPT($0) }
             gptTask.stopPlayback = { [weak self] in self?.stopPlayback() }
@@ -304,6 +304,7 @@ enum CredentialStore {
         let route = usingGPTLive ? "v1/live/stream" : "v1/stream"
         do { var u = URLComponents(url:try baseURL().appendingPathComponent(route),resolvingAgainstBaseURL:false)!; u.scheme = "wss"; u.queryItems=[URLQueryItem(name:"audio",value:"pcm_24000")]; if usingGPTLive {
                 audioSequence = 0
+                if provider == .alder { u.queryItems?.append(URLQueryItem(name: "voice", value: "alder")) }
                 if usingJarvis { u.queryItems?.append(URLQueryItem(name: "voice", value: "jarvis")) }
                 u.queryItems?.append(contentsOf: [
 

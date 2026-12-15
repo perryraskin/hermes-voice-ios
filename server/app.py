@@ -74,6 +74,7 @@ async def capabilities(request):
     if c.get('ELEVENLABS_KEY'): providers.append('elevenlabs')
     if gpt_live.ready(c):
         providers.append('gpt_live')
+        if gpt_live.live_hybrid.custom_voice(c): providers.append('gpt_alder')
         if 'fish_live3' in providers and gpt_live.jarvis.configured(c):
             providers.append('gpt_jarvis')
     return web.json_response({

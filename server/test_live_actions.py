@@ -46,6 +46,13 @@ class ActionTests(IsolatedAsyncioTestCase):
             return 'Get directions to the museum'
 
         self.assertEqual(await self.actions.handle(self.device, finalize), '')
+        self.assertTrue(self.actions.superseded)
+        self.recording.append(QUIET, 4)
+        full = AsyncMock(return_value='Get directions to the museum, actually never mind.')
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}'):
+            self.assertIsNone(await self.actions.handle(self.device, full))
+        full.assert_awaited_once_with((VOICE + QUIET) * 2)
+        self.assertFalse(self.actions.superseded)
         self.device.send_json.assert_not_awaited()
 
     async def test_correction_reaches_router_intact(self):
@@ -159,6 +166,9 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual((await prompt.read())[:4], b'RIFF')
 
     async def test_read_only_delegation_returns_snapshot_without_hermes_reply(self):
+        await self.check_read(True)
+
+    async def check_read(self, delegated):
         result = asyncio.get_running_loop().create_future()
 
         async def live(request):
@@ -170,8 +180,12 @@ class LiveProtocolTests(AioHTTPTestCase):
                 await socket.receive_json()
             await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 120,
                                     'delta': 'What did we do?'})
-            await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
-                                    'delegation': {'id': 'd', 'target': 'client'}})
+            if delegated:
+                await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
+                                        'delegation': {'id': 'd', 'target': 'client'}})
+            else:
+                await socket.send_json({'type': 'session.output_transcript.delta', 'end_ms': 200,
+                                        'delta': 'An invented project.'})
             result.set_result(await socket.receive_json())
             await socket.receive()
             return socket
@@ -180,6 +194,8 @@ class LiveProtocolTests(AioHTTPTestCase):
         mock.router.add_get('/live', live)
         async with TestServer(mock) as server:
             with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(gpt_live, 'needs_verification', return_value=True), \
+                 patch.object(jarvis.Speech, 'speak') as speak, \
                  patch.object(gpt_live, 'transcribe', return_value='What did we do in T3?'), \
                  patch('fish_trial.ask_model', return_value='{"intent":"activity"}'), \
                  patch('live_context.lookup', return_value={'title': 'Test project'}) as lookup, \
@@ -190,50 +206,20 @@ class LiveProtocolTests(AioHTTPTestCase):
                     for i, data in enumerate((VOICE, QUIET), 1):
                         await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
                     reply = await asyncio.wait_for(result, 2)
-                    self.assertEqual(reply['delegation_id'], 'd')
+                    self.assertEqual(reply['delegation_id'], 'd' if delegated else None)
+                    speak.assert_not_called()
                     self.assertIn('Test project', reply['content'])
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()
 
-    async def test_undelegated_guess_is_held_until_read_finishes(self):
-        async def live(request):
-            socket = web.WebSocketResponse()
-            await socket.prepare(request)
-            await socket.receive_json()
-            await socket.send_json({'type': 'session.started'})
-            for role, text in [('input', 'Which project had the most changes last month?'),
-                               ('output', 'An invented project.')]:
-                await socket.send_json(dict(type='session.' + role + '_transcript.delta',
-                                            end_ms=120 if role == 'input' else 240, delta=text))
-            await socket.receive()
-            return socket
-
-        mock = web.Application()
-        mock.router.add_get('/live', live)
-        spoken = asyncio.Queue()
-
-        async def speak(self, text):
-            spoken.put_nowait(text)
-
-        async def model(*args):
-            await asyncio.sleep(.02)
-            return next(replies)
-
-        replies = iter(['{"intent":"activity","group_by":"project"}', 'Project Orion.'])
-        async with TestServer(mock) as server:
-            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
-                 patch.object(jarvis.Speech, 'speak', speak), \
-                 patch('fish_trial.ask_model', side_effect=model), \
-                 patch('live_context.search_commentary', return_value='Orion') as read:
-                path = '/v1/live/stream?voice=jarvis&actions=2&timezone=America/New_York'
-                async with self.client.ws_connect(path, headers=self.auth):
-                    self.assertEqual(await asyncio.wait_for(spoken.get(), 2), 'Project Orion.')
-                    self.assertEqual(read.call_args.args[2], {'group_by': 'project'})
+    async def test_undelegated_jarvis_guess_requires_final_audio(self):
+        await self.check_read(False)
 
     async def test_direct_caption_cannot_issue_writes(self):
-        with patch('fish_trial.ask_model', return_value='{"intent":"directions"}'):
-            with self.assertRaises(ValueError):
-                await gpt_live.check_direct_reply(None, {}, [], None)
+        # A missing classifier key must fail closed and require final audio.
+        with patch.object(gpt_live, 'ClientSession') as client:
+            self.assertTrue(await gpt_live.needs_verification(client, {}, []))
+            client.post.assert_not_called()
 
     async def test_meridian_uses_verified_phone_result_without_fish_synthesis(self):
         await self.check_native_result(delegated=True)

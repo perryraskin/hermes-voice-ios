@@ -62,7 +62,7 @@ class GPTLiveTests(AioHTTPTestCase):
             ws = web.WebSocketResponse()
             await ws.prepare(request)
             start = await ws.receive_json(timeout=2)
-            self.assertEqual(start['session']['model'], 'gpt-live-1')
+            self.assertEqual(start['session']['model'], 'gpt-live-1.1')
             self.assertEqual(start['session']['audio']['output']['voice'], 'meridian')
             await ws.send_json({'type': 'session.started'})
             self.assertEqual((await ws.receive_json(timeout=2))['type'], 'session.input_audio.mute')

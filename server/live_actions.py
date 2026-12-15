@@ -107,6 +107,7 @@ class LiveActions:
     async def handle(self, device, finalize):
         """None means a conversational turn. Empty means the phone owns the response."""
         started = time.monotonic()
+        self.superseded = False
         recording = self.recording
         try:
             pcm, revision = await recording.finish()
@@ -114,6 +115,7 @@ class LiveActions:
         except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError):
             return "I couldn't verify the full request. Please say it again."
         if revision != recording.revision:
+            self.superseded = True
             return ''
         transcribed = time.monotonic()
         digest = secrets.token_hex(32)
@@ -121,13 +123,15 @@ class LiveActions:
         if not self.trial.note_owner_turn(self.sid, digest, self.number, time.time()):
             return ''
         self.active = digest
-        self.history.append({'role': 'user', 'content': text})
-        verdict = await self.trial.navigation_turn(self.sid, digest, list(self.history),
+        turn = {'role': 'user', 'content': text}
+        verdict = await self.trial.navigation_turn(self.sid, digest, [*self.history, turn],
                                                    weather_enabled=True, reminder_enabled=True,
                                                    lights_enabled=self.lights, contextual=True)
         if self.active != digest or revision != recording.revision:
+            self.superseded = revision != recording.revision
             self.invalidate()
             return ''
+        self.history.append(turn)
         kind = verdict['intent']
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})

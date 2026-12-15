@@ -1,6 +1,13 @@
 import XCTest
 @testable import HermesVoice
 final class VoiceProviderTests:XCTestCase {
+    func testAlderUsesNativeLiveWithNavigation() {
+        let providers = VoiceProvider.available(in: ["voice_providers": ["gpt_live", "gpt_alder"]])
+        XCTAssertEqual(VoiceProvider.resolve(preference: "gpt_alder", available: providers), .alder)
+        XCTAssertTrue(VoiceProvider.alder.nativeLive)
+        XCTAssertTrue(VoiceProvider.alder.supportsSpokenNavigation)
+    }
+
     func testJarvisSupportsPhoneActions() {
         let available = VoiceProvider.available(in: ["voice_providers": ["fish_live3", "gpt_live", "gpt_jarvis"]])
         XCTAssertEqual(VoiceProvider.resolve(preference: "gpt_jarvis", available: available), .jarvis)
