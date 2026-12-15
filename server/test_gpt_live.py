@@ -533,7 +533,7 @@ class GPTLiveTests(AioHTTPTestCase):
                 record.assert_not_called()
                 reply.assert_not_called()
 
-    async def test_navigation_delegation_is_refused_without_lookup_or_task(self):
+    async def test_legacy_delegation_is_read_only_and_cannot_offer_navigation(self):
         self.app['config']['GPT_LIVE_TASKS_ENABLED'] = True
         async def live(request):
             ws = web.WebSocketResponse()
@@ -544,9 +544,10 @@ class GPTLiveTests(AioHTTPTestCase):
                                 'delta': 'Take me to the Library.'})
             await ws.send_json({'type': 'session.delegation.created', 'offset_ms': 70,
                                 'delegation': {'id': 'assistant-only', 'target': 'client'}})
+            await ws.receive_json(timeout=2)  # progress
             result = await ws.receive_json(timeout=2)
             self.assertEqual(result['type'], 'session.commentary.append')
-            self.assertIn('Spoken navigation requires Fish Audio', result['content'])
+            self.assertIn('cannot run phone actions', result['content'])
             await ws.send_json({'type': 'session.closed'})
             await ws.receive_json(timeout=2)
             return ws
@@ -556,13 +557,14 @@ class GPTLiveTests(AioHTTPTestCase):
         async with TestServer(upstream) as server:
             with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
                  patch.object(voice_tasks, 'record_with_id') as record, \
-                 patch.object(gpt_live, 'hermes_reply') as reply:
+                 patch.object(gpt_live, 'hermes_reply', return_value='I cannot run phone actions.') as reply:
                 async with self.client.ws_connect('/v1/live/stream', headers=self.auth) as ws:
                     self.assertEqual((await ws.receive_json(timeout=2))['type'], 'ready')
                     self.assertEqual((await ws.receive_json(timeout=2))['type'], 'live_user_caption')
                     await ws.receive(timeout=2)
                 record.assert_not_called()
-                reply.assert_not_called()
+                reply.assert_awaited_once()
+                self.assertIn(gpt_live.NAVIGATION_NOTICE, reply.await_args.args[3])
 
     def test_latest_utterance_excludes_earlier_speech_and_assistant_words(self):
         history = [
@@ -646,6 +648,9 @@ class GPTLiveTests(AioHTTPTestCase):
             body = await request.json()
             self.assertNotIn('tools', body)
             self.assertFalse(body['store'])
+            context = json.loads(body['messages'][-1]['content'])
+            if context['transcript'] == 'Yes.':
+                return draft_response(None)
             contexts.append(json.loads(body['messages'][-1]['content']))
             return draft_response(task)
 
@@ -669,9 +674,9 @@ class GPTLiveTests(AioHTTPTestCase):
             await ws.send_json({'type': 'task_capture.commit', 'frames': 1})
 
         async def draft(ws):
-            await ws.send_json({'type': 'task_capture.begin', 'mode': 'voice'})
+            await ws.send_json({'type': 'task_capture.begin', 'mode': 'manual'})
             await event(ws, 'ready')
-            await commit(ws, transcript + ' End task recording.')
+            await commit(ws, transcript)
             return await event(ws, 'final')
 
         async def start_confirmation(ws, preview):
@@ -699,18 +704,16 @@ class GPTLiveTests(AioHTTPTestCase):
                         for _ in range(3):
                             self.assertIn('caption', (await ws.receive_json(timeout=2))['type'])
                         release_wake.set()
-                        await event(ws, 'trigger')
+                        self.assertEqual((await ws.receive_json(timeout=2))['type'], 'live_user_caption')
                         self.assertEqual(delivered, [])
 
-                        await ws.send_json({'type': 'task_capture.begin', 'mode': 'voice'})
-                        await event(ws, 'ready')
-                        await commit(ws, transcript)
+                        await ws.send_json({'type': 'task_capture.begin', 'mode': 'obsolete'})
                         await event(ws, 'rejected')
                         self.assertFalse(contexts)
 
-                        await ws.send_json({'type': 'task_capture.begin', 'mode': 'voice'})
+                        await ws.send_json({'type': 'task_capture.begin', 'mode': 'manual'})
                         await event(ws, 'ready')
-                        await commit(ws, 'Yes. End task recording.')
+                        await commit(ws, 'Yes.')
                         await event(ws, 'clarify')
                         self.assertFalse(contexts)
 
@@ -746,7 +749,7 @@ class GPTLiveTests(AioHTTPTestCase):
         self.assertEqual(payload['finalized_owner_transcript'], transcript)
         self.assertEqual(payload['composed_task'], task)
         self.assertEqual(payload['conversation_reference'], contexts[-1]['reference'])
-        self.assertEqual([turn['role'] for turn in payload['conversation_reference']], ['user', 'assistant'])
+        self.assertEqual([turn['role'] for turn in payload['conversation_reference']], ['user', 'assistant', 'user'])
 
     def test_confirmation_handles_digit_punctuation_without_ignoring_extra_words(self):
         phrase = ('one', 'two', 'three', 'four')

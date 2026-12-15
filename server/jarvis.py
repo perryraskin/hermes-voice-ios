@@ -17,7 +17,7 @@ INSTRUCTIONS = (
     'Speak in concise, natural sentences with light British wit. For directions, '
     'weather, reminders or home lighting requests, delegate to the client immediately. '
     'The phone can switch to Fish to hear a fresh request. Never claim an action '
-    'happened. If no switch occurs, suggest the Maps and actions button.'
+    'happened. If no switch occurs, explain that the action is unavailable.'
 )
 
 

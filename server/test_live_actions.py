@@ -195,20 +195,42 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()
 
+    async def test_undelegated_guess_is_held_until_read_finishes(self):
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            for role, text in [('input', 'Which project had the most changes last month?'),
+                               ('output', 'An invented project.')]:
+                await socket.send_json(dict(type='session.' + role + '_transcript.delta',
+                                            end_ms=120 if role == 'input' else 240, delta=text))
+            await socket.receive()
+            return socket
 
-class ActivityTests(IsolatedAsyncioTestCase):
-    def test_relative_days_follow_local_briefing_across_midnight(self):
-        from datetime import datetime, timedelta
-        from live_context import activity_snapshot
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        spoken = asyncio.Queue()
 
-        now = datetime(2026, 12, 15, 23, 50).astimezone()
-        row = dict(thread='private', title='Test project', status='completed', project='Demo',
-                   updated=now.strftime('%a 5:50 PM'))
-        data = dict(generated=now.isoformat(), jobs=[row])
-        self.assertEqual(activity_snapshot(data, now.date())['recent_T3_jobs'][0]['updated'], 'today 5:50 PM')
-        later = activity_snapshot(data, now.date() + timedelta(days=1))['recent_T3_jobs'][0]
-        self.assertEqual(later['updated'], 'yesterday 5:50 PM')
-        self.assertNotIn('thread', later)
-        from live_context import today_summary
-        self.assertIn('Test project', today_summary(activity_snapshot(data, now.date())))
-        self.assertNotIn('Test project', today_summary(activity_snapshot(data, now.date() + timedelta(days=1))))
+        async def speak(self, text):
+            spoken.put_nowait(text)
+
+        async def model(*args):
+            await asyncio.sleep(.02)
+            return next(replies)
+
+        replies = iter(['{"intent":"activity","group_by":"project"}', 'Project Orion.'])
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(jarvis.Speech, 'speak', speak), \
+                 patch('fish_trial.ask_model', side_effect=model), \
+                 patch('live_context.search_commentary', return_value='Orion') as read:
+                path = '/v1/live/stream?voice=jarvis&actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth):
+                    self.assertEqual(await asyncio.wait_for(spoken.get(), 2), 'Project Orion.')
+                    self.assertEqual(read.call_args.args[2], {'group_by': 'project'})
+
+    async def test_direct_caption_cannot_issue_writes(self):
+        with patch('fish_trial.ask_model', return_value='{"intent":"directions"}'):
+            with self.assertRaises(ValueError):
+                await gpt_live.check_direct_reply(None, {}, [], None)

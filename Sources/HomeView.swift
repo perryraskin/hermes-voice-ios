@@ -405,8 +405,6 @@ private struct GPTTaskControls: View {
                         if capture.canFinishManually {
                             Button("Finish recording", systemImage: "stop.circle") { capture.finishManually() }
                                 .buttonStyle(.borderedProminent)
-                        } else {
-                            Text("Say “End task recording” when finished.").font(.footnote)
                         }
                     }
                 case .starting, .preparing:

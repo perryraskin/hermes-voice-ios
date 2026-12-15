@@ -30,7 +30,7 @@ final class GPTTaskCaptureTests: XCTestCase {
         let capture = GPTTaskCapture()
         var events: [[String: Any]] = []
         capture.send = { events.append($0) }
-        capture.begin(voice: false)
+        capture.beginManualCapture()
         capture.handle(WireEvent(type: "task_capture.ready"))
         capture.finishManually()
         capture.sample(Data([22, 0]), rms: 0.2, timestamp: .max, inputStart: 0, inputLength: 1)
@@ -51,7 +51,7 @@ final class GPTTaskCaptureTests: XCTestCase {
         let capture = GPTTaskCapture()
         var events: [[String: Any]] = []
         capture.send = { events.append($0) }
-        capture.begin(voice: false)
+        capture.beginManualCapture()
         capture.handle(WireEvent(type: "task_capture.ready"))
         capture.finishManually()
         capture.sample(Data([22, 0]), rms: 0.2, timestamp: .max, inputStart: 0, inputLength: 1)
@@ -71,12 +71,12 @@ final class GPTTaskCaptureTests: XCTestCase {
         let capture = GPTTaskCapture()
         var events: [[String: Any]] = []
         capture.send = { events.append($0) }
-        capture.begin(voice: true)
+        capture.handle(WireEvent(type: "task_capture.draft"))
         capture.cancel(announce: true)
         XCTAssertEqual(capture.phase, .idle)
         XCTAssertEqual(capture.status, "")
         XCTAssertEqual(events.last?["type"] as? String, "task_capture.cancel")
-        capture.begin(voice: true)
+        capture.handle(WireEvent(type: "task_capture.draft"))
         capture.handle(WireEvent(type: "task_capture.rejected"))
         XCTAssertEqual(capture.phase, .idle)
         XCTAssertEqual(capture.status, "")
@@ -87,7 +87,7 @@ final class GPTTaskCaptureTests: XCTestCase {
         let capture = GPTTaskCapture()
         var events: [[String: Any]] = []
         capture.send = { events.append($0) }
-        capture.begin(voice: false)
+        capture.beginManualCapture()
         capture.handle(WireEvent(type: "task_capture.ready"))
         capture.finishManually()
         capture.sample(Data([22, 0]), rms: 0.2, timestamp: .max, inputStart: 0, inputLength: 1)

@@ -360,7 +360,6 @@ enum CredentialStore {
         error=e.text ?? "Voice is unavailable."; state = .listening
     default:
         if taskCaptureAvailable && e.type.hasPrefix("task_capture.") {
-            if e.type == "task_capture.trigger" && (muted || pcmPending != 0 || !(engine?.isRunning ?? false)) { return }
             if e.type == "task_capture.draft" && (muted || !(engine?.isRunning ?? false)) {
                 sendGPT(["type": "task_capture.cancel"])
                 return

@@ -970,9 +970,11 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                     intent = fish_handoffs.interpret_handoff(value, project_options, pending_task)
                     if intent['intent'] == 'handoff' and intent['route'] == 't3':
                         intent['project_name'] = project_names.get(intent['project_id'] or voice_tasks.DEFAULT_T3_PROJECT)
-                elif contextual and live and value.get('intent') in ('activity', 'today', 'memory', 'draft'):
+                elif contextual and live and value.get('intent') in (*live_context.READS, 'draft'):
                     # Never offer a read or draft as an executable phone action.
                     intent = {'intent': 'none', 'live_tool': value['intent']}
+                    if value['intent'] in live_context.READS:
+                        intent['search'] = live_context.query(value)
                 elif contextual:
                     intent = voice_actions.validate_action(
                         value, history[-1]['content'], now=now, options=options, prior=prior,
