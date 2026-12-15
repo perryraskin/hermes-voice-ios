@@ -4,7 +4,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
+from urllib.request import Request, urlopen
+from uuid import UUID
 
 REPO = 'perryraskin/hermes-voice-ios'
 REMOTE = 'git@github.com:' + REPO + '.git'
@@ -141,24 +144,115 @@ def decision(job, pr):
     return 'merge'
 
 
+PR_FIELDS = ('state,isDraft,baseRefName,headRefName,headRefOid,baseRefOid,isCrossRepository,'
+             'reviewDecision,reviews,statusCheckRollup,mergeStateStatus,mergeable,mergeCommit')
+
+
+def record_merge(path, job, pr):
+    # A maintainer can merge between ticks or after the CLI times out.
+    if (pr['state'] != 'MERGED' or not (pr.get('mergeCommit') or {}).get('oid')
+            or pr['headRefOid'] != job['head'] or pr['baseRefName'] != 'main'
+            or pr['isCrossRepository'] or pr['headRefName'] != job['branch']):
+        return False
+    receipt = dict(job, state='MERGED', mergeCommit=pr['mergeCommit'], confirmed=time.time())
+    temp = path.with_name('merged.tmp')
+    temp.write_text(json.dumps(receipt))
+    temp.replace(path.with_name('merged.json'))
+    path.unlink()
+    return True
+
+
 def reconcile(state):
-    for path in sorted((state / 'repairs').glob('*/pending.json')):
+    root = state / 'repairs'
+    for path in sorted(root.glob('*/pending.json')) + sorted(root.glob('*/review.json')):
+        manual = path.name == 'review.json'
+        if manual and (not path.with_name('attempts.json').exists()
+                       or time.time() - path.stat().st_mtime < 900):
+            continue
         job = json.loads(path.read_text())
         age = time.time() - job['created']
         if age < 60:
             continue
-        fields = ('state,isDraft,baseRefName,headRefName,headRefOid,baseRefOid,isCrossRepository,'
-                  'reviewDecision,reviews,statusCheckRollup,mergeStateStatus,mergeable')
-        pr = json.loads(output(state, 'gh', 'pr', 'view', job['url'], '--json', fields))
+        pr = json.loads(output(state, 'gh', 'pr', 'view', job['url'], '--json', PR_FIELDS))
+        if record_merge(path, job, pr):
+            continue
+        if manual:
+            if pr['state'] != 'OPEN' or pr['headRefOid'] != job['head']:
+                path.rename(path.with_name('unlinked.json'))
+            else:
+                path.touch()
+            continue
         action = decision(job, pr)
         if action == 'wait' and age < 86400:
             continue
         if action == 'merge' and age < 86400:
             output(state, 'gh', 'pr', 'merge', job['url'], '--squash', '--match-head-commit', job['head'])
-            merged = json.loads(output(state, 'gh', 'pr', 'view', job['url'], '--json', 'state,mergeCommit'))
-            if merged['state'] != 'MERGED':
-                continue
-            path.with_name('merged.json').write_text(json.dumps(dict(job, **merged)))
-            path.unlink()
+            merged = json.loads(output(state, 'gh', 'pr', 'view', job['url'], '--json', PR_FIELDS))
+            record_merge(path, job, merged)
         else:
             path.rename(path.with_name('review.json'))
+
+
+def superlog(config, endpoint, body=None):
+    url = config['api'] + '/api/projects/' + str(UUID(config['project'])) + '/incidents' + endpoint
+    request = Request(url, headers={'Origin': config['origin'], 'Content-Type': 'application/json'},
+                      method='PATCH' if body else 'GET', data=json.dumps(body).encode() if body else None)
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def matches(detail, link):
+    incident = detail['incident']
+    issues = detail['issues']
+    if (incident['service'] != 'hermes-voice-ios' or incident.get('mergedIntoId')
+            or not issues or len(issues) != incident['issueCount'] or link['build'] == '0'):
+        return False
+    for issue in issues:
+        attrs = (issue.get('lastSample') or {}).get('logAttrs') or {}
+        if (issue['service'] != incident['service'] or issue['status'] != incident['status']
+                or issue['exceptionType'] != 'VoiceStartup.' + link['stage']
+                or attrs.get('stage') != link['stage'] or attrs.get('build') != link['build']
+                or attrs.get('origin') != 'intent' or attrs.get('id') not in link['ids']
+                or attrs.get('result') not in ('failed', 'interrupted')):
+            return False
+    return True
+
+
+def resolve(config, link):
+    resolved = []
+    for row in superlog(config, '?status=all&limit=200'):
+        item = row['incident']
+        if item['service'] != 'hermes-voice-ios' or item['status'] not in ('open', 'resolved'):
+            continue
+        endpoint = '/' + str(UUID(item['id']))
+        detail = superlog(config, endpoint)
+        if not matches(detail, link):
+            continue
+        if detail['incident']['status'] == 'open':
+            superlog(config, endpoint, {'status': 'resolved', 'resolution': 'problem_resolved'})
+            detail = superlog(config, endpoint)
+        if detail['incident']['status'] != 'resolved' or not matches(detail, link):
+            raise ValueError('Resolution not confirmed')
+        resolved.append(item['id'])
+    return resolved
+
+
+def sync_resolutions(state, config):
+    for path in (state / 'repairs').glob('*/merged.json'):
+        link = path.with_name('attempts.json')
+        receipt = path.with_name('superlog.json')
+        if not link.exists() or receipt.exists():
+            continue
+        try:
+            job = json.loads(path.read_text())
+            if job['state'] != 'MERGED' or not job['mergeCommit']['oid']:
+                continue
+            ids = resolve(config, json.loads(link.read_text()))
+            if ids or time.time() - job['confirmed'] > 86400:
+                result = dict(pr=job['url'], commit=job['mergeCommit']['oid'], incidents=ids,
+                              status='resolved' if ids else 'needs_review')
+                temp = receipt.with_suffix('.tmp')
+                temp.write_text(json.dumps(result))
+                temp.replace(receipt)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print('Superlog resolution will retry:', type(error).__name__, file=sys.stderr)

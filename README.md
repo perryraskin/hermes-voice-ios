@@ -209,3 +209,26 @@ on a trusted build host where running generated Swift tests is acceptable.
    changes leaves the PR for manual review. Removing the config or disabling it
    stops future automatic PR processing. Stop the monitor to interrupt an active job.
    This automation does not deploy the server or publish a release.
+
+#### Resolve linked Superlog incidents on merge
+
+To enable resolution, add a `superlog` object to the private `repair-pr.json`.
+Use `api` for the HTTPS API origin without a trailing slash, `origin` for the
+dashboard origin and `project` for its UUID. The monitor needs an authenticated
+route to both the incident list and the incident update endpoint. The Studio uses
+its Tailscale identity through the local access proxy. Keep credentials out of Git.
+
+The monitor stores triggering attempt IDs in private `attempts.json`. GitHub must
+confirm a merge of the tested repair head into main, whether by the monitor or
+a maintainer. PR creation, passing tests and closing without merging do not qualify.
+PRs held for manual review are checked every 15 minutes. Changes to the tested
+head require manual resolution.
+
+The monitor checks the latest 200 incidents and marks a matching incident as
+**Problem resolved** only if every linked issue matches the service, stage, build
+and a triggering intent failure ID. It reads back the incident and issue statuses
+and records the PR, merge commit and incident IDs in `superlog.json`. Failed API
+calls retry on later ticks. Unmatched incidents remain untouched and the local
+receipt records `needs_review` after 24 hours without a match. Resolution does
+not silence recurrences. A merge confirms the source change, not installation on
+the phone.

@@ -15,12 +15,13 @@ class MonitorTest(unittest.TestCase):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
-        db.execute('create table attempts(stage, build, elapsed, result, origin, started)')
+        db.execute('create table attempts(stage, build, elapsed, result, origin, started, id text default "attempt")')
         for origin in ['retry', 'intent', 'intent']:
-            db.execute("insert into attempts values ('transport','123',580,'failed',?,100)", (origin,))
+            db.execute("insert into attempts(stage, build, elapsed, result, origin, started) values ('transport','123',580,'failed',?,100)", (origin,))
         self.assertEqual(monitor.recurring(db, 101), [])
-        db.execute("insert into attempts values ('transport','123',590,'failed','intent',100)")
+        db.execute("insert into attempts(stage, build, elapsed, result, origin, started) values ('transport','123',590,'failed','intent',100)")
         row, = monitor.recurring(db, 101)
+        self.assertEqual(row['attempt_ids'], 'attempt,attempt,attempt')
         self.assertEqual(monitor.recurring(db, 90000), [])
         with tempfile.TemporaryDirectory() as tmp, patch.object(monitor, 'STATE', Path(tmp)), \
                 patch.object(monitor, 'build_candidate') as build, patch.object(monitor.subprocess, 'run') as run:

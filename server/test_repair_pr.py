@@ -58,7 +58,7 @@ class RepairTest(unittest.TestCase):
             run.assert_not_called()
             clock.return_value = 180
             run.side_effect = [json.dumps({**self.pr, 'statusCheckRollup': [{'state':'PENDING'}]}),
-                               json.dumps(self.pr), '', '{"state":"MERGED","mergeCommit":{"oid":"ghi"}}']
+                               json.dumps(self.pr), '', json.dumps({**self.pr, 'state':'MERGED', 'mergeCommit':{'oid':'ghi'}})]
             repair.reconcile(root)
             self.assertTrue(pending.exists())
             repair.reconcile(root)
@@ -134,3 +134,70 @@ class RepairTest(unittest.TestCase):
             self.assertEqual(job['base'], base)
             self.assertEqual(git('rev-parse', job['branch'], cwd=remote), job['head'])
             self.assertEqual(git('show', job['head'] + ':' + name, cwd=remote), '// after')
+
+    def test_manual_merge_requires_main_and_original_tested_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / 'repairs/123-transport'
+            directory.mkdir(parents=True)
+            path = directory / 'pending.json'
+            path.write_text(json.dumps(self.job))
+            merged = dict(self.pr, state='MERGED', mergeCommit={'oid':'ghi'})
+            for change in [dict(headRefOid='other'), dict(baseRefName='dev'), dict(mergeCommit=None),
+                           dict(state='CLOSED'), dict(isCrossRepository=True)]:
+                self.assertFalse(repair.record_merge(path, self.job, {**merged, **change}))
+            with patch.object(repair, 'output', return_value=json.dumps(merged)) as run:
+                repair.reconcile(root)
+                run.assert_called_once()
+            self.assertFalse(path.exists())
+            self.assertTrue((directory / 'merged.json').exists())
+
+
+class ResolutionTest(unittest.TestCase):
+    def setUp(self):
+        self.link = dict(build='123', stage='transport', ids=['a','b','c'])
+        self.attrs = dict(build='123', stage='transport', origin='intent', id='b', result='failed')
+        self.item = dict(id='456789ab-1234-4567-89ab-123456789abc', service='hermes-voice-ios',
+                         issueCount=1, status='open')
+        self.issue = dict(service='hermes-voice-ios', status='open', exceptionType='VoiceStartup.transport',
+                          lastSample=dict(logAttrs=self.attrs))
+        self.detail = dict(incident=self.item, issues=[self.issue])
+        self.done = dict(incident=dict(self.item, status='resolved'),
+                         issues=[dict(self.issue, status='resolved')])
+
+    def test_new_occurrence_other_build_and_mixed_incidents_stay_open(self):
+        self.assertTrue(repair.matches(self.detail, self.link))
+        for key, value in [('build','456'), ('id','new'), ('origin','retry'),
+                           ('stage','microphone'), ('result','success')]:
+            with patch.dict(self.attrs, {key: value}):
+                self.assertFalse(repair.matches(self.detail, self.link))
+        with patch.dict(self.item, issueCount=2):
+            other = dict(self.issue, exceptionType='Unrelated')
+            self.assertFalse(repair.matches(dict(self.detail, issues=[self.issue,other]), self.link))
+        with patch.dict(self.item, mergedIntoId='different'):
+            self.assertFalse(repair.matches(self.detail, self.link))
+
+    def test_confirmed_merge_resolves_once_and_retries_outage(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repair,'superlog') as api:
+            root = Path(tmp)
+            d = root / 'repairs/123-transport'
+            d.mkdir(parents=True)
+            (d/'attempts.json').write_text(json.dumps(self.link))
+            repair.sync_resolutions(root, {})
+            api.assert_not_called()
+            (d/'merged.json').write_text(json.dumps(dict(state='MERGED', url='pr',
+                                                        mergeCommit={'oid':'ghi'}, confirmed=100)))
+            api.side_effect = [TimeoutError(), [self.detail], self.detail, {}, self.done]
+            repair.sync_resolutions(root, {})
+            self.assertFalse((d/'superlog.json').exists())
+            repair.sync_resolutions(root, {})
+            repair.sync_resolutions(root, {})
+            self.assertEqual(api.call_count, 5)
+            self.assertEqual(api.call_args_list[3].args[2],
+                             dict(status='resolved', resolution='problem_resolved'))
+            self.assertEqual(json.loads((d/'superlog.json').read_text())['incidents'], [self.item['id']])
+
+    def test_already_resolved_requires_no_write(self):
+        with patch.object(repair,'superlog', side_effect=[[self.done], self.done]) as api:
+            self.assertEqual(repair.resolve({}, self.link), [self.item['id']])
+            self.assertEqual(api.call_count, 2)
