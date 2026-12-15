@@ -219,3 +219,26 @@ on a trusted build host where running generated Swift tests is acceptable.
    changes leaves the PR for manual review. Removing the config or disabling it
    stops future automatic PR processing. Stop the monitor to interrupt an active job.
    This automation does not deploy the server or publish a release.
+
+### Quick replies experiment
+
+This branch keeps the speaking portrait. In Settings, Quick replies defaults on for
+new manual Fish Audio conversations. Turn it off before starting another conversation
+to compare with the regular Hermes path. Incoming attention calls and GPT Live are unchanged.
+
+Deploy both the transport and Fish callback with the same trial database and
+`quick_voice.py`. With voice tasks enabled, the transport warms an optional local
+OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1/chat/completions`
+(model `qwen3.6-35b-a3b-64k`) at session setup. After final speech verification,
+the callback can send up to five recent messages (1,800 characters total) to that
+local model for a short tool-free draft and a separate review while the regular
+cloud router runs. Only an approved reply ready by a no-action verdict can be used.
+Slow or unavailable local inference falls back automatically. Cloud routing still
+receives the conversation. This mode does not enable offline use.
+
+The test app requests timing collection in both modes. Inspect `fish_timing.fields`
+in the trial database or the local Superlog `voice-turn` scope. Compare `path`,
+`draft_ms`, `route_ms`, `bridge_ms` and, when available, `phone_ms`. Drafting and
+routing overlap. The phone measures from final transcription to detected remote speech
+level, which approximates playback. Timing records exclude conversation text and audio.
+Session creation prunes database timing records older than seven days.

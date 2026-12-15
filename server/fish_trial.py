@@ -8,6 +8,7 @@ import asyncio,hmac,json,secrets,sqlite3,time,uuid,re
 from pathlib import Path
 from fish_events import finalized_speech
 import fish_handoffs
+import quick_voice
 import voice_actions
 import voice_tasks
 from urllib.parse import urlsplit
@@ -199,6 +200,44 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         self.db.commit()
         self.runs={};self.created=[];self.session_locks={};self.intents={}
         self.last_holding_lines = {}
+        self.db.execute("CREATE TABLE IF NOT EXISTS fish_speed(session TEXT PRIMARY KEY, enabled INTEGER)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS fish_timing(session TEXT,digest TEXT,created REAL,fields TEXT,PRIMARY KEY(session,digest))")
+        self.db.commit()
+        self.background = set()
+
+    def background_job(self, coro):
+        task = asyncio.create_task(coro)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+        return task
+
+    def report(self, sid, digest, fields):
+        try:
+            with self.db:
+                self.db.execute('INSERT OR REPLACE INTO fish_timing VALUES(?,?,?,?)',
+                                (sid, digest, time.time(), json.dumps(fields)))
+            if self.config.get('FISH_TRIAL_DB') != ':memory:':
+                self.background_job(quick_voice.export(dict(fields, turn=digest[:16])))
+        except sqlite3.Error:
+            pass
+
+    async def playback(self, request):
+        event = await request.json()
+        if not isinstance(event, dict) or type(event.get('elapsed')) is not int or not 0 <= event['elapsed'] <= 60000:
+            raise web.HTTPBadRequest()
+        row = self.db.execute(
+            'SELECT t.session,t.digest,t.fields FROM fish_timing t JOIN fish_sessions s ON s.id=t.session '
+            'JOIN fish_owner_turns o ON o.session=t.session AND o.digest=t.digest '
+            'WHERE s.fish_id=? AND s.ended=0 AND s.expires>? AND t.created>? '
+            'AND NOT EXISTS(SELECT 1 FROM fish_owner_turns newer WHERE newer.session=s.id AND newer.rowid>o.rowid) '
+            'ORDER BY t.created DESC LIMIT 1',
+            (request.match_info['session'], time.time(), time.time()-60)).fetchone()
+        if row:
+            fields = json.loads(row[2])
+            if 'phone_ms' not in fields:
+                self.report(row[0], row[1], dict(fields, phone_ms=event['elapsed']))
+        return web.Response(status=204)
+
 
     @property
     def ready(self):return all(self.config.get(k) for k in ('FISH_API_KEY','FISH_AGENT_ID','FISH_CALLBACK_KEY'))
@@ -317,6 +356,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         self.created=[t for t in self.created if t>now-60]
         if len(self.created)>=2:raise web.HTTPTooManyRequests(text='Please wait before starting another trial')
         if self.db.execute('SELECT count(*) FROM fish_sessions WHERE ended=0 AND expires>?',(now,)).fetchone()[0]>=3:raise web.HTTPTooManyRequests(text='End the previous trial first')
+        self.db.execute("DELETE FROM fish_speed WHERE session NOT IN (SELECT id FROM fish_sessions)")
+        self.db.execute("DELETE FROM fish_timing WHERE created<?", (now-7*86400,))
         self.created.append(now)
         sid=secrets.token_urlsafe(32);native='fish-voice-'+str(uuid.uuid4());expires=now+int(self.config.get('FISH_SESSION_SECONDS',1800))+60
         self.db.execute('INSERT INTO fish_sessions(id,native_id,expires,call_id) VALUES(?,?,?,?)',(sid,native,expires,call));self.db.commit()
@@ -336,6 +377,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if navigation_version:
             self.db.execute('UPDATE fish_sessions SET navigation_version=?,weather_version=?,reminder_version=?,lights_version=?,timezone=? WHERE id=?',
                             (navigation_version,weather_version,reminder_version,lights_version,zone.key if zone else None,sid));self.db.commit()
+        if not call and navigation_version == 2 and data.get('quick_voice') == '1' and self.config.get('VOICE_TASKS_ENABLED'):
+            self.background_job(quick_voice.warm())
         payload={'agent_id':self.config['FISH_AGENT_ID'],'end_user_id':'hermes-owner','timezone':zone.key if zone else 'America/New_York','record_audio':False,'tool_events':False,'llm_extra_body':{'bridge_session':sid}}
         overrides = {}
         if voice_id is not None:
@@ -357,6 +400,10 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 final_only = verified_version is not None and await self.published_version(http) == verified_version
             if result.get('transport')!='livekit':raise web.HTTPBadGateway(text='Unsupported Fish transport')
             self.db.execute('UPDATE fish_sessions SET fish_id=?,final_only=? WHERE id=?',(result['session_id'],int(final_only),sid));self.db.commit()
+            if not call and navigation_version == 2 and data.get('quick_voice') in ('0', '1'):
+                with self.db:
+                    self.db.execute('INSERT INTO fish_speed VALUES(?,?)',
+                                    (sid, int(final_only and data['quick_voice'] == '1')))
             result['navigation_version'] = navigation_version
             result['weather_version'] = weather_version
             result['reminder_version'] = reminder_version
@@ -1059,7 +1106,9 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             self.db.execute('UPDATE fish_deferred SET claimed=1 WHERE session=? AND nonce=?',(sid,match[1]));self.db.commit()
             return await self.speak(request,result[0])
         started = time.monotonic()
+        received = time.time()
         speech = await self.provider_speech(row[1])
+        lookup_ms = round(1000*(time.monotonic()-started))
         if speech is None:
             return await self.speak(request, 'I couldn’t verify the last spoken turn. Please try again.')
         # A delayed callback for a different turn has nothing to say.
@@ -1074,11 +1123,44 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         navigation, call, weather, reminder, lights = self.db.execute(
             'SELECT navigation_version,call_id,weather_version,reminder_version,lights_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
         intent = {'intent': 'none'}
+        mode = self.db.execute('SELECT enabled FROM fish_speed WHERE session=?',(sid,)).fetchone()
+        trace = dict(callback_ms=round(1000*(received-speech.finished_at)), lookup_ms=lookup_ms,
+                     path='standard', enabled=bool(mode and mode[0]))
         if (navigation in (1, 2) or self.handoffs_enabled(sid)) and not call:
             # The contextual app matches every action against its exact latest
             # finalized owner turn before sending an authenticated claim.
-            intent = await self.navigation_turn(sid,digest,history,weather_enabled=bool(weather),reminder_enabled=bool(reminder),
-                                                lights_enabled=lights == 2,contextual=navigation == 2)
+            # Only the existing authenticated router can authorize a device action.
+            # Drafts have no tools and never extend the wait for that decision.
+            candidate = None
+            if (mode and mode[0] and navigation == 2 and self.handoffs_enabled(sid)
+                    and not self.navigation_options(sid)
+                    and not self.db.execute('SELECT 1 FROM fish_pending_handoff WHERE session=?', (sid,)).fetchone()
+                    and not self.db.execute('SELECT 1 FROM fish_navigation WHERE session=? AND digest=?', key).fetchone()):
+                candidate = self.background_job(quick_voice.attempt(history, trace))
+            route_start = time.monotonic()
+            try:
+                intent = await self.navigation_turn(sid,digest,history,weather_enabled=bool(weather),reminder_enabled=bool(reminder),
+                                                    lights_enabled=lights == 2,contextual=navigation == 2)
+            finally:
+                if candidate and not candidate.done():
+                    candidate.cancel()
+                    trace['draft'] = 'late'
+            trace['route_ms'] = round(1000*(time.monotonic()-route_start))
+            if mode:
+                if not self.current_owner_turn(*key):
+                    return await self.speak(request, '')
+                if intent['intent'] == 'none' and candidate and candidate.done() and not candidate.cancelled():
+                    answer = candidate.result() if candidate.exception() is None else None
+                    if answer:
+                        with self.db:
+                            inserted = self.db.execute("INSERT OR IGNORE INTO fish_runs(session,digest,status,response,started) VALUES(?,?,'done',?,?)",
+                                            (*key, answer, time.time()))
+                        if inserted.rowcount:
+                            trace.update(path='quick', bridge_ms=round(1000*(time.monotonic()-started)))
+                            self.report(*key, trace)
+                elif intent['intent'] != 'none':
+                    trace['path'] = 'action'
+                    self.report(*key, trace)
             if intent['intent'] in ('clarify', 'unavailable'):
                 current = self.db.execute('SELECT state FROM fish_navigation WHERE session=? AND digest=?', key).fetchone()
                 if not current or current[0] != 'answered':
@@ -1105,12 +1187,19 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 self.runs[key]={'chunks':[],'done':False,'changed':asyncio.Condition()}
                 self.runs[key]['task']=asyncio.create_task(self.generate(key,row[0],text,history[:-1],intent))
         run=self.runs[key]
+        if mode and not cached and key in self.runs:
+            run['timing'] = trace
         deferred=self.db.execute('SELECT nonce FROM fish_deferred WHERE session=? AND digest=?',key).fetchone()
         if not deferred and not run['done']:
             try:
                 async with run['changed']:
                     await asyncio.wait_for(run['changed'].wait_for(lambda:run['done']),timeout=min(float(self.config.get('FISH_INLINE_SECONDS',5)), max(.05, 8.25 - (time.monotonic() - started))))
             except asyncio.TimeoutError:pass
+        if mode and not cached and self.current_owner_turn(*key):
+            trace.update(bridge_ms=round(1000*(time.monotonic()-started)), deferred=bool(deferred or not run['done']))
+            self.report(*key, trace)
+        if mode and not self.current_owner_turn(*key):
+            return await self.speak(request, '')
         if deferred or not run['done']:
             self.db.execute('INSERT OR IGNORE INTO fish_deferred(session,digest,nonce) VALUES(?,?,?)',(*key,secrets.token_urlsafe(24)));self.db.commit()
             return await self.speak(request, self.holding_line(sid, run))
@@ -1143,6 +1232,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             await self.generate_once(key,native,text,reference,intent)
 
     async def generate_once(self,key,native,text,reference=(),intent=None):
+        generation_start = time.monotonic()
         owner_text = text
         run=self.runs[key]
         active_tools = run['active_tools'] = {}
@@ -1189,7 +1279,14 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                     elif guard_task_speech:
                         text, request_id = await asyncio.to_thread(
                             voice_tasks.record_with_id, self.config, native, text)
-                async with http.post(self.config['HERMES_URL'].rstrip('/')+'/chat/completions',headers={'Authorization':'Bearer '+self.config['HERMES_KEY'],'X-Hermes-Session-Id':native},json={'model':'hermes-agent','model_options':{'reasoning_effort':'low','service_tier':'priority'},'stream':True,'messages':[{'role':'user','content':text}]}) as response:
+                messages = [{'role':'user','content':text}]
+                # A quick answer never entered native history. Pass the bounded
+                # provider dialogue as context for subsequent full-agent turns.
+                if (not request_id and (intent or {}).get('intent') == 'none' and
+                        self.db.execute("SELECT 1 FROM fish_timing WHERE session=? AND json_extract(fields,'$.path')='quick'",
+                                        (key[0],)).fetchone()):
+                    messages = reference[-6:] + messages
+                async with http.post(self.config['HERMES_URL'].rstrip('/')+'/chat/completions',headers={'Authorization':'Bearer '+self.config['HERMES_KEY'],'X-Hermes-Session-Id':native},json={'model':'hermes-agent','model_options':{'reasoning_effort':'low','service_tier':'priority'},'stream':True,'messages':messages}) as response:
                     response.raise_for_status()
                     event = ''
                     async for raw in response.content:
@@ -1227,8 +1324,13 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                         choices=json.loads(data).get('choices',[])
                         if choices:
                             chunk=choices[0].get('delta',{}).get('content','')
-                            if chunk:await add(chunk)
+                            if chunk:
+                                if 'timing' in run:
+                                    run['timing'].setdefault('first_text_ms',round(1000*(time.monotonic()-generation_start)))
+                                await add(chunk)
             answer=''.join(run['chunks']) or 'I did not receive a response. Please check before repeating that request.'
+            if 'timing' in run:
+                run['timing']['generation_ms'] = round(1000*(time.monotonic()-generation_start))
             if guard_task_speech:
                 outcome = await asyncio.to_thread(voice_tasks.finish_task_turn, request_id)
                 verdict = fish_task_answer(outcome, request_id)
@@ -1239,6 +1341,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                         answer = await voice_tasks.screen_reply(http, self.config, answer, owner_text)
                 else:
                     answer = verdict
+            if 'timing' in run and 'generation_ms' in run['timing']:
+                run['timing']['review_ms'] = round(1000*(time.monotonic()-generation_start))-run['timing']['generation_ms']
             run['chunks'] = [answer]
             self.db.execute('UPDATE fish_runs SET status=?,response=? WHERE session=? AND digest=?',('done',answer,*key));self.db.commit()
         except Exception:
@@ -1276,6 +1380,7 @@ def install(app,config):
     app.router.add_post('/v1/fish/observation',trial.observation)
     app.router.add_post('/v1/fish/sessions/{session}/end',trial.end_session)
     app.router.add_get('/v1/fish/sessions/{session}/results',trial.results)
+    app.router.add_post('/v1/fish/sessions/{session}/playback',trial.playback)
     app.router.add_post('/v1/fish/sessions/{session}/navigation/match',trial.resolve_navigation)
     app.router.add_post('/v1/fish/sessions/{session}/navigation/ack',trial.navigation_ack)
     app.router.add_post('/v1/fish/sessions/{session}/weather',trial.weather_reply)

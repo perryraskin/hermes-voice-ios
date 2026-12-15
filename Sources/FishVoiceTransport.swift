@@ -34,6 +34,7 @@ struct FishLightDelivery {
 }
 
 @MainActor final class FishVoiceTransport:NSObject,RoomDelegate {
+    private var finalReceived: TimeInterval?
     private var portraitTrack: RemoteAudioTrack?
     private func observePlayback(_ track: RemoteAudioTrack?) {
         guard track !== portraitTrack, let audio = session?.portraitAudio else { return }
@@ -80,6 +81,7 @@ struct FishLightDelivery {
         var body: [String: String] = [:]
         body["call_id"] = session?.attentionCallID
         if session?.attentionCallID == nil {
+            body["quick_voice"] = (UserDefaults.standard.object(forKey: "quickFishReplies") as? Bool ?? true) ? "1" : "0"
             body["navigation_version"] = "1"
             body["contextual_actions"] = "2"
             body["timezone"] = TimeZone.autoupdatingCurrent.identifier
@@ -123,7 +125,12 @@ struct FishLightDelivery {
                     .compactMap { $0.track as? RemoteAudioTrack }.first
                 self.observePlayback(track)
                 self.session?.level=CGFloat(self.room.localParticipant.audioLevel)
-                self.session?.playbackLevel=CGFloat(self.room.remoteParticipants.values.map(\.audioLevel).max() ?? 0)
+                let level = self.room.remoteParticipants.values.map(\.audioLevel).max() ?? 0
+                self.session?.playbackLevel=CGFloat(level)
+                if level > 0.01, self.session?.state == .speaking, let start = self.finalReceived {
+                    self.finalReceived = nil
+                    self.reportPlayback(since: start)
+                }
             }
         }
         for participant in room.remoteParticipants.values { updateState(participant.attributes["lk.agent.state"]) }
@@ -208,7 +215,21 @@ struct FishLightDelivery {
             }
         }
         guard Self.acceptsNavigationFinal(isFinal:isFinal,isOwner:isOwner,version:token?.navigation_version) else { return }
+        if session?.attentionCallID == nil { finalReceived = ProcessInfo.processInfo.systemUptime }
         promptPollUntil=Date().addingTimeInterval(10)
+    }
+
+    // First remote level observed after a final segment, not speaker hardware timing.
+    private func reportPlayback(since start: TimeInterval) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        guard let token, (0...60000).contains(elapsed) else { return }
+        var request = URLRequest(url: host.appendingPathComponent("v1/fish/sessions/\(token.session_id)/playback"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 3
+        request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["elapsed": elapsed])
+        Task { _ = try? await PrivateHTTP.data(for: request) }
     }
     /// Whether an offered verdict may be acted on now. One that cannot is left
     /// unacknowledged, so the host offers it again or tells the owner it failed.

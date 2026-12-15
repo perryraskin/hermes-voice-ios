@@ -157,6 +157,7 @@ struct TranscriptView: View {
     }
 }
 struct SettingsView: View {
+    @AppStorage("quickFishReplies") private var quickReplies = true
     @AppStorage("speakingPortrait") private var portrait = true
     @AppStorage(FishVoice.nameKey) private var fishVoiceName = ""
     @AppStorage(VoiceProvider.preferenceKey) private var voiceProvider=VoiceProvider.preferred.rawValue
@@ -167,6 +168,11 @@ struct SettingsView: View {
             Toggle("Speaking avatar", isOn: $portrait)
         } footer: {
             Text("Estimates mouth shapes from English speech on this iPhone. Turn off or use Reduce Motion for the waveform.")
+        }
+        Section {
+            Toggle("Quick replies", isOn: $quickReplies).disabled(session.active)
+        } footer: {
+            Text("For Fish Audio conversations, your Mac can prepare short answers while Hermes checks for actions. Applies to the next conversation.")
         }
         Section("Private connection") { if !session.error.isEmpty { Text(session.error).font(.footnote).foregroundStyle(.orange) }; TextField("https://your-host.tailnet.ts.net:port",text:$session.host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityLabel("Private host URL"); SecureField("Device credential",text:$session.token).accessibilityLabel("Device credential"); Button("Test connection") { session.save(); Task { await session.testConnection() } }; Label(session.connected ? "Connected to Hermes Voice":"Not connected",systemImage:session.connected ? "checkmark.circle":"network") }
         Section { NavigationLink("Calls & attention") { AttentionSettingsView() } }

@@ -95,6 +95,61 @@ class FishCallbackTests(AioHTTPTestCase):
         line = (await response.text()).splitlines()[0]
         return json.loads(line.removeprefix('data: '))['choices'][0]['delta']['content']
 
+    def quick_mode(self):
+        self.bridge.config.update(VOICE_TASKS_ENABLED=True)
+        self.bridge.db.execute("UPDATE fish_sessions SET native_id='fish-voice-test', final_only=1, navigation_version=2, timezone='UTC'")
+        self.bridge.db.execute("INSERT INTO fish_speed VALUES('registered',1)")
+        self.bridge.db.commit()
+        self.reply_safe = True
+
+    async def test_quick_turn_still_routes_and_replays_once(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', AsyncMock(return_value='Good afternoon!')) as draft:
+            self.assertEqual(await self.said(await self.send()), 'Good afternoon!')
+            self.assertEqual(await self.said(await self.send()), 'Good afternoon!')
+            draft.assert_awaited_once()
+        self.assertEqual(len(self.intent_questions), 1)
+        self.assertEqual(self.executions, 0)
+        fields = json.loads(self.bridge.db.execute('SELECT fields FROM fish_timing').fetchone()[0])
+        self.assertEqual(fields['path'], 'quick')
+        self.assertNotIn('Hello', str(fields))
+        with patch('quick_voice.draft', AsyncMock(return_value=None)):
+            body = self.body()
+            body['messages'] += [{'role':'assistant','content':'Good afternoon!'}, {'role':'user','content':'What did you just say?'}]
+            self.assertEqual(await self.said(await self.send(body)), 'Hello from Hermes.')
+            self.assertEqual(self.native_body['messages'][-2]['content'], 'Good afternoon!')
+
+    async def test_quick_draft_cannot_override_router(self):
+        self.quick_mode()
+        self.intent_reply = lambda _: '{"intent":"clarify","question":"Which place?"}'
+        with patch('quick_voice.draft', AsyncMock(return_value='Done!')):
+            self.assertEqual(await self.said(await self.send()), 'Which place?')
+        self.assertEqual(self.executions, 0)
+
+    async def test_quick_draft_does_not_delay_full_reply(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', lambda _: asyncio.sleep(10)):
+            response = await asyncio.wait_for(self.send(), 1)
+            self.assertEqual(await self.said(response), 'Hello from Hermes.')
+        self.assertEqual(self.executions, 1)
+
+    async def test_quick_disabled_or_missing_proof_never_drafts(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', AsyncMock()) as draft:
+            self.bridge.provider_speech.side_effect = None
+            self.bridge.provider_speech.return_value = None
+            self.assertIn('verify', await self.said(await self.send()))
+            self.bridge.provider_speech.side_effect = lambda _: self.current_speech
+            self.bridge.db.execute('UPDATE fish_speed SET enabled=0')
+            self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
+            draft.assert_not_awaited()
+
+    async def test_quick_rejected_review_falls_back(self):
+        self.quick_mode()
+        with patch('quick_voice.complete', AsyncMock(side_effect=['I sent it.', 'BLOCK'])):
+            self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
+        self.assertEqual(self.executions, 1)
+
     async def test_navigation_is_read_from_meaning_not_a_fixed_phrase(self):
         self.opt_in()
         # None of these use the two phrases the retired matcher required.
