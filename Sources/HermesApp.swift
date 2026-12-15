@@ -17,6 +17,7 @@ struct WireEvent: Decodable {
     let text: String?
     let audio: String?
     let turn: String?
+    let jarvis: Bool?
     let taskCapture: Bool?
     let id: String?
     let task: String?
@@ -24,12 +25,13 @@ struct WireEvent: Decodable {
     let proof: String?
 
     init(type: String, text: String? = nil, audio: String? = nil, turn: String? = nil,
-         taskCapture: Bool? = nil, id: String? = nil, task: String? = nil,
+         jarvis: Bool? = nil, taskCapture: Bool? = nil, id: String? = nil, task: String? = nil,
          challenge: [String]? = nil, proof: String? = nil) {
         self.type = type
         self.text = text
         self.audio = audio
         self.turn = turn
+        self.jarvis = jarvis
         self.taskCapture = taskCapture
         self.id = id
         self.task = task
@@ -106,6 +108,17 @@ enum CredentialStore {
     private var socket: URLSessionWebSocketTask?
     private var fishTransport:FishVoiceTransport?
     private var usingGPTLive=false
+    @Published private(set) var usingJarvis = false
+    func switchToActions() {
+        guard usingJarvis, active, !starting, !muted, !systemManagedAudio,
+              attentionCallID == nil, gptTask.phase == .idle, availableProviders.contains(.fish) else { return }
+        end()
+        let epoch = generation
+        Task {
+            guard generation == epoch, !active, !systemManagedAudio else { return }
+            await start(actionsOnly: true)
+        }
+    }
     @Published private(set) var taskCaptureAvailable = false
     let gptTask = GPTTaskCapture()
     private var gptCapability = false
@@ -241,7 +254,7 @@ enum CredentialStore {
         return try JSONDecoder().decode([FishVoice].self, from: data)
     }
 
-    func start(fromIntent: Bool = false) async {
+    func start(fromIntent: Bool = false, actionsOnly: Bool = false) async {
         guard !active, !starting else { return }
         if !fromIntent { startup.begin(.connection) }
         startup.mark(.connection)
@@ -255,8 +268,14 @@ enum CredentialStore {
         guard await AVAudioApplication.requestRecordPermission() else { error = "Allow microphone access in iPhone Settings."; state = .failed; return }
         guard generation == attempt else { return }
         startup.mark(.transport)
-        let preference=UserDefaults.standard.string(forKey:VoiceProvider.preferenceKey)
-        let available=attentionCallID == nil ? availableProviders : availableProviders.subtracting([.gptLive])
+        let preference = actionsOnly ? VoiceProvider.fish.rawValue : UserDefaults.standard.string(forKey:VoiceProvider.preferenceKey)
+        let available=attentionCallID == nil ? availableProviders : availableProviders.subtracting([.gptLive, .jarvis])
+        if actionsOnly && !available.contains(.fish) {
+            state = .failed; error = "Fish actions are unavailable."; return
+        }
+        if attentionCallID == nil, preference == VoiceProvider.jarvis.rawValue, !available.contains(.jarvis) {
+            state = .failed; error = "Jarvis is unavailable on your private host."; return
+        }
         if attentionCallID == nil, preference == VoiceProvider.gptLive.rawValue, !available.contains(.gptLive) {
             state = .failed;error="GPT Live is unavailable on your private host. Choose another engine in Settings.";return
         }
@@ -272,13 +291,14 @@ enum CredentialStore {
             } catch { guard generation == epoch else { return };end();state = .failed;self.error=error.localizedDescription }
             return
         }
-        usingGPTLive = provider == .gptLive
+        usingJarvis = provider == .jarvis
+        usingGPTLive = provider == .gptLive || usingJarvis
         if usingGPTLive {
             gptTask.send = { [weak self] in self?.sendGPT($0) }
             gptTask.stopPlayback = { [weak self] in self?.stopPlayback() }
         }
         let route = usingGPTLive ? "v1/live/stream" : "v1/stream"
-        do { var u = URLComponents(url:try baseURL().appendingPathComponent(route),resolvingAgainstBaseURL:false)!; u.scheme = "wss"; u.queryItems=[URLQueryItem(name:"audio",value:"pcm_24000")]; if usingGPTLive && gptCapability { u.queryItems?.append(URLQueryItem(name:"task_capture",value:"2")) }; if let attentionCallID { u.queryItems?.append(URLQueryItem(name:"call_id",value:attentionCallID)) }; var r = URLRequest(url:u.url!); r.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization"); let ws = URLSession.shared.webSocketTask(with:r); socket = ws; ws.resume(); generation = UUID(); let epoch = generation; entries = []; muted = false
+        do { var u = URLComponents(url:try baseURL().appendingPathComponent(route),resolvingAgainstBaseURL:false)!; u.scheme = "wss"; u.queryItems=[URLQueryItem(name:"audio",value:"pcm_24000")]; if usingJarvis { u.queryItems?.append(URLQueryItem(name:"voice",value:"jarvis")) }; if usingGPTLive && gptCapability { u.queryItems?.append(URLQueryItem(name:"task_capture",value:"2")) }; if let attentionCallID { u.queryItems?.append(URLQueryItem(name:"call_id",value:attentionCallID)) }; var r = URLRequest(url:u.url!); r.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization"); let ws = URLSession.shared.webSocketTask(with:r); socket = ws; ws.resume(); generation = UUID(); let epoch = generation; entries = []; muted = false
             receiveTask = Task { do { while !Task.isCancelled { let msg = try await ws.receive(); guard self.generation == epoch else { return }; if case .string(let str) = msg { do {
                 try self.handle(JSONDecoder().decode(WireEvent.self,from:Data(str.utf8)))
             } catch is DecodingError where self.usingGPTLive {
@@ -288,6 +308,12 @@ enum CredentialStore {
     }
     func handle(_ e: WireEvent) throws { guard active else { return }; switch e.type {
     case "ready":
+        if usingJarvis && e.jarvis != true {
+            end()
+            state = .failed
+            error = "The private host did not start Jarvis."
+            return
+        }
         taskCaptureAvailable = usingGPTLive && gptCapability && e.taskCapture == true
         recognitionReady=true;onReady?();try beginCaptureIfReady()
     case "context": turn=e.turn;state = .thinking
@@ -296,7 +322,7 @@ enum CredentialStore {
     case "text": guard e.turn == turn else { return }; if entries.last?.role == "Hermes" { entries[entries.count-1].text += " " + (e.text ?? "") } else { entries.append(.init(role:"Hermes",text:e.text ?? "")) }
     case "text_delta": guard e.turn == turn else { return };if entries.last?.role == "Hermes" { entries[entries.count-1].text += e.text ?? "" } else { entries.append(.init(role:"Hermes",text:e.text ?? "")) }
     case "audio": guard e.turn == turn, let s=e.audio,let d=Data(base64Encoded:s) else { return }; audioQueue.append(d); try playNext()
-    case "pcm_audio": guard !gptTask.isolatesAudio, e.turn == turn,let s=e.audio,let d=Data(base64Encoded:s),!d.isEmpty else { return };pcmRemainder.append(d);let count=pcmRemainder.count & ~1;if count > 0 { pcmQueue.append(Data(pcmRemainder.prefix(count)));pcmRemainder.removeFirst(count);playPCM() }
+    case "pcm_audio": guard (!usingJarvis || recognitionReady), !gptTask.isolatesAudio, e.turn == turn,let s=e.audio,let d=Data(base64Encoded:s),!d.isEmpty else { return };pcmRemainder.append(d);let count=pcmRemainder.count & ~1;if count > 0 { pcmQueue.append(Data(pcmRemainder.prefix(count)));pcmRemainder.removeFirst(count);playPCM() }
     case "live_user_caption", "live_assistant_caption":
         guard let text=e.text else { return }
         let role=e.type == "live_user_caption" ? "You" : "Hermes"
@@ -306,6 +332,7 @@ enum CredentialStore {
             entries.append(.init(role:role,text:text))
         }
         liveCaptionRole=role
+    case "fish_actions": switchToActions()
     case "interrupted": stopPlayback(); turn=nil; state = .listening
     case "done": if state != .speaking { state = .listening }
     case "error":
@@ -442,7 +469,7 @@ enum CredentialStore {
         #endif
         gptTask.cancel(notifyingServer: false)
         gptOutbox = []; gptSending = false; taskCaptureAvailable = false
-        fishTransport?.end();fishTransport=nil;fishEntries=[:];usingGPTLive=false;liveCaptionRole=nil
+        fishTransport?.end();fishTransport=nil;fishEntries=[:];usingGPTLive=false;usingJarvis=false;liveCaptionRole=nil
         generation=UUID(); pendingSends=0; turn=nil; receiveTask?.cancel(); receiveTask=nil; socket?.cancel(with:.normalClosure,reason:nil); socket=nil; if let engineObserver { NotificationCenter.default.removeObserver(engineObserver);self.engineObserver=nil };stopPlayback();pcmPlayer=nil; engine?.stop(); engine?.inputNode.removeTap(onBus:0); engine=nil; player?.stop(); player=nil; stopMetering(); audioQueue=[]; voiceFrames=0; level=0; muted=false; state = .ready; recognitionReady=false;attentionCallID=nil;if !systemManagedAudio { try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation) };onEnded?();systemManagedAudio=false;audioActivated=true }
     func receiveFishTranscript(id:String,role:String,text:String) {
         guard fishTransport != nil else { return }

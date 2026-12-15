@@ -1,6 +1,12 @@
 import XCTest
 @testable import HermesVoice
 final class VoiceProviderTests:XCTestCase {
+    func testJarvisIsAnExplicitChoice() {
+        let available = VoiceProvider.available(in: ["voice_providers": ["fish_live3", "gpt_live", "gpt_jarvis"]])
+        XCTAssertEqual(VoiceProvider.resolve(preference: "gpt_jarvis", available: available), .jarvis)
+        XCTAssertEqual(VoiceProvider.resolve(preference: nil, available: available), .fish)
+        XCTAssertFalse(VoiceProvider.jarvis.supportsSpokenNavigation)
+    }
     func testSelectionAndLegacyCompatibility() {
         XCTAssertEqual(VoiceProvider.resolve(preference:"fish_live3",available:[.fish,.elevenLabs]),.fish)
         XCTAssertEqual(VoiceProvider.resolve(preference:"elevenlabs",available:[.fish,.elevenLabs]),.elevenLabs)

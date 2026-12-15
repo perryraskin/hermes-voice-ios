@@ -19,7 +19,8 @@ Home Assistant entity syntax, excluded appliance and indicator classes, hidden/d
 
 ## GPT Live, Watch and older transports
 
-- GPT Live's ordinary conversation uses realtime captions and read-only delegation. The host has a fixed directions refusal matcher for “take me to” and “get me directions to/for.” Partial deltas lack a reliable owner-final signal and cannot mint a task or open Maps. Manual Fish action support is not wired into GPT Live.
+- The Jarvis experiment on `experiment/voice-speed` adds a manual and model-selected handoff to a fresh Fish session. The selector receives only a speech excerpt and returns an engine choice. A new spoken request through Fish is required for any action. The cue asks for that repeat. No action payload crosses the handoff.
+- GPT Live Meridian's ordinary conversation uses realtime captions and read-only delegation. The host has a fixed directions refusal matcher for “take me to” and “get me directions to/for.” Partial deltas lack a reliable owner-final signal and cannot mint a task or open Maps. Manual Fish action support is not wired into GPT Live.
 - GPT Live task capture has an exact start phrase, an end-marker regex, acknowledgment and pronoun heuristics before composition, and a “confirm” plus fresh four-digit challenge path with a number-word table. UI approval also exists. A future semantic capture protocol still needs finalized speech, fresh approval proof, replay protection, and a receipt.
 - The Apple Watch bridges Fish or GPT Live for conversation. It does not implement the iPhone's on-device action executors or final-claim protocol. ElevenLabs uses its own provider-final speech events and Hermes conversation. Neither is covered by the contextual phone protocol.
 - Timers stay on `codex/fish-spoken-timers`. A resumed version needs the model to resolve duration, corrections and cancellations, while AlarmKit ownership, one-time claim and structured duration bounds enforce permissions.

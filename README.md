@@ -2,6 +2,14 @@
 
 A minimal native iPhone and CarPlay voice client for a dedicated [Hermes Agent](https://github.com/NousResearch/hermes-agent) profile. Connect to a private host over Tailscale and choose a supported speech provider. Incoming agent calls use CallKit and PushKit; no phone number is required.
 
+## GPT Live with Jarvis
+
+Choose **Settings → Voice engine → GPT Live · Jarvis** on iPhone. The private host needs GPT Live, the existing Fish agent and a configured `FISH_VOICE_ID` for Jarvis. The default remains Fish Audio. The Watch uses Fish when the phone selects Jarvis. Incoming calls keep their existing routing.
+
+OpenAI receives live microphone audio. The host discards Meridian audio and streams assistant caption text to Fish Audio for speech synthesis. Fish returns 24 kHz PCM for playback and lip sync. This uses both services and adds synthesis time. Interrupting with new speech stops queued Jarvis playback once Live reports your words.
+
+For directions, local weather, reminders or lights, tap **Maps & actions** during a Jarvis conversation. A recognized spoken request can also switch engines hands-free. Repeat the full request once Fish is listening. This starts a fresh session and clears the previous transcript. No destination, reminder or device operation is authorized by partial captions. Fish keeps its existing permission, confirmation and capability checks. If the switch is missed, use the button when safe or select Fish before driving. The next manual conversation uses your saved engine again.
+
 ## Speaking avatar experiment
 
 On this branch, start **Talk** on iPhone to see the avatar. Turn off **Settings → Speaking avatar** to restore the waveform. Reduce Motion also uses the waveform. CarPlay and Apple Watch are unchanged.
@@ -224,7 +232,7 @@ on a trusted build host where running generated Swift tests is acceptable.
 
 This branch keeps the speaking portrait. In Settings, Quick replies defaults on for
 new manual Fish Audio conversations. Turn it off before starting another conversation
-to compare with the regular Hermes path. Incoming attention calls and GPT Live are unchanged.
+to compare with the regular Hermes path. Quick replies does not change incoming attention calls or GPT Live.
 
 Deploy both the transport and Fish callback with the same trial database and
 `quick_voice.py`. With voice tasks enabled and final speech verified, the callback

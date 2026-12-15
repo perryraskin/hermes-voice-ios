@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, WSMsgType, web
 
 import voice_tasks
+import jarvis
 
 
 LIVE_URL = 'wss://api.openai.com/v1/live/sessions'
@@ -51,6 +52,8 @@ INSTRUCTIONS = (
     'Keep ordinary answers and clarifying questions free of task status. For a submitted '
     'task, speak its receipt or failure only after the backend provides the outcome. '
     'Ask the user to clarify if crucial details are missing. '
+)
+NAVIGATION_NOTICE = (
     'Spoken navigation is unavailable with GPT Live. For a request to take the user '
     'to a place or get directions, say: Spoken navigation requires Fish Audio. '
     'Switch to Fish Audio in Settings and ask again. Do not delegate navigation '
@@ -275,7 +278,8 @@ class Recording:
     frames: int = 0
 
 
-async def relay(device, upstream, http, config, assignment_jobs, *, capture_enabled=False):
+async def relay(device, upstream, http, config, assignment_jobs, *, capture_enabled=False, use_jarvis=False):
+    speech = jarvis.Speech(device, http, config) if use_jarvis else None
     session_id = 'voice-' + str(uuid.uuid4())
     history = deque(maxlen=240)
     context_history = deque(maxlen=240)
@@ -493,6 +497,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         continue
                     capture_version += 1
                     capture_reference = reference_turns(context_history)
+                    if speech:
+                        await speech.interrupt()
                     capture = Recording(mode, time.monotonic(), bytearray())
                     await device.send_json({'type': 'task_capture.ready'})
                 elif kind == 'task_capture.confirm.begin':
@@ -501,6 +507,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         await discard_capture()
                         continue
                     confirmation_proof = None
+                    if speech:
+                        await speech.interrupt()
                     capture = Recording('confirm', time.monotonic(), bytearray())
                     await device.send_json({'type': 'task_capture.confirm.ready'})
                 elif kind == 'task_capture.audio':
@@ -547,6 +555,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 continue
             kind = event['type']
             if kind == 'session.output_audio.delta':
+                if speech:
+                    continue
                 audio = event.get('delta')
                 pcm = decode_pcm(audio)
                 if capture is None and preview is None and pcm and any(pcm):
@@ -559,13 +569,19 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     continue
                 history.append((role, start, end, delta if role == 'user' else ''))
                 if capture is None and preview is None:
+                    if speech:
+                        if role == 'assistant':
+                            speech.append(delta)
+                        elif delta.strip():
+                            await speech.interrupt()
                     context_history.append((role, start, end, delta))
                     if role == 'user' and capture_enabled and not busy():
                         offset, phrase, _ = latest_utterance(history, after=max(last_wake, last_delegated), cutoff=end)
                         if words(phrase) == WAKE_WORDS:
                             last_wake = offset
                             await device.send_json({'type': 'task_capture.trigger'})
-                    await device.send_json({'type': 'live_' + role + '_caption', 'text': delta})
+                    if not speech or role == 'user':
+                        await device.send_json({'type': 'live_' + role + '_caption', 'text': delta})
             elif kind == 'session.delegation.created':
                 delegation, cutoff = event.get('delegation'), event.get('offset_ms')
                 if not isinstance(delegation, dict) or delegation.get('target') != 'client' or type(cutoff) is not int:
@@ -576,12 +592,15 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 if delegation_id in seen:
                     continue
                 seen.add(delegation_id)
-                latest_user, transcript, whole = latest_utterance(history, after=max(last_delegated, last_wake), cutoff=cutoff)
+                # Live can timestamp delegation one caption before the last word.
+                # Include an already received tail only for the engine selector.
+                previous = max(last_delegated, last_wake)
+                latest_user, transcript, whole = latest_utterance(history, after=previous, cutoff=cutoff)
                 if capture is not None or preview is not None or not transcript or busy():
                     await speak(delegation_id, 'Ask the user to repeat or clarify once the current request finishes.')
                     continue
                 last_delegated = latest_user
-                if re.fullmatch(r"\s*(?:please\s+)?(?:take me to|get me directions (?:to|for))\s+.+", transcript, re.I):
+                if not speech and re.fullmatch(r"\s*(?:please\s+)?(?:take me to|get me directions (?:to|for))\s+.+", transcript, re.I):
                     # A refusal is safe even for incomplete captions: no lookup,
                     # task provenance, or Maps operation is derived from deltas.
                     await speak(delegation_id, 'Spoken navigation requires Fish Audio. Switch to Fish Audio in Settings and ask again.')
@@ -594,14 +613,35 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     context += ' For the most recent voice-started T3 job, use voice_t3_status when asked for its status.'
                 if not whole:
                     context += ' The question may be incomplete. Ask for clarification if needed.'
-                job = asyncio.create_task(delegate(delegation_id, context + '\n\n' + transcript))
+                if speech:
+                    speech.allowed.clear()
+                job = asyncio.create_task(route(delegation_id, context, transcript, previous, cutoff))
                 job_is_assignment = False
             elif kind == 'error':
                 raise ValueError('GPT Live reported a session error')
             elif kind == 'session.closed':
                 return
 
+    async def route(identifier, context, transcript, previous, cutoff):
+        if speech:
+            try:
+                await asyncio.sleep(.25)
+                # Exclude the reply that Live may already have started.
+                tail = max((end for role, _, end, _ in history
+                            if role == 'user' and cutoff < end <= cutoff + 600), default=cutoff)
+                offset, excerpt, whole = latest_utterance(history, after=previous, cutoff=tail)
+                if whole and excerpt and await jarvis.needs_phone(http, config, excerpt):
+                    if not muted and not any(role == 'user' and end > offset for role, _, end, _ in history):
+                        await speech.interrupt()
+                        speech.handoff()
+                    return
+            finally:
+                speech.allowed.set()
+        await delegate(identifier, context + '\n\n' + transcript)
+
     workers = [asyncio.create_task(receive_audio()), asyncio.create_task(receive_live())]
+    if speech:
+        workers.append(asyncio.create_task(speech.run()))
     try:
         done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -643,6 +683,10 @@ async def stream(request):
         raise web.HTTPServiceUnavailable(text='GPT Live is not configured')
     if 'call_id' in request.query:
         raise web.HTTPBadRequest(text='GPT Live is available for manually started sessions')
+    use_jarvis = request.query.get('voice') == 'jarvis'
+    if use_jarvis and not (jarvis.configured(config) and request.app['fish_trial'].ready):
+        raise web.HTTPServiceUnavailable(text='Jarvis is unavailable')
+    instructions = INSTRUCTIONS + (jarvis.INSTRUCTIONS if use_jarvis else NAVIGATION_NOTICE)
     capture_enabled = request.query.get('task_capture') == '2' and task_capture_enabled(config)
     device = web.WebSocketResponse(max_msg_size=256 * 1024, heartbeat=20)
     await device.prepare(request)
@@ -655,15 +699,17 @@ async def stream(request):
                 await upstream.send_json({
                     'type': 'session.start',
                     'event_id': str(uuid.uuid4()),
-                    'session': {'model': 'gpt-live-1', 'instructions': INSTRUCTIONS,
+                    'session': {'model': 'gpt-live-1', 'instructions': instructions,
                                 'audio': {'format': {'type': 'audio/pcm', 'rate': 24000},
                                           'output': {'voice': 'meridian'}},
                                 'delegation': {'type': 'client'}},
                 })
                 await asyncio.wait_for(wait_until_started(upstream), timeout=10)
-                await device.send_json({'type': 'ready', **({'taskCapture': True} if capture_enabled else {})})
+                await device.send_json({'type': 'ready', **({'jarvis': True} if use_jarvis else {}),
+                                        **({'taskCapture': True} if capture_enabled else {})})
                 await asyncio.wait_for(relay(device, upstream, http, config,
-                                             request.app['gpt_live_assignment_jobs'], capture_enabled=capture_enabled),
+                                             request.app['gpt_live_assignment_jobs'], capture_enabled=capture_enabled,
+                                             use_jarvis=use_jarvis),
                                        timeout=SESSION_SECONDS)
     except (ClientError, asyncio.TimeoutError, ValueError, binascii.Error, KeyError, TypeError):
         if not device.closed:

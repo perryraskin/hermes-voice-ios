@@ -66,7 +66,7 @@ final class WatchLiveBridge {
             }
             var path = "v1/stream"
             var query = [URLQueryItem(name: "audio", value: "pcm_24000")]
-            if provider == .fish {
+            if provider == .fish || provider == .jarvis {
                 path = "v1/watch/fish/stream"
                 query = []
                 if let voiceID = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voiceID.isEmpty {

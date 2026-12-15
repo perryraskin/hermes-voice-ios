@@ -72,7 +72,10 @@ async def capabilities(request):
     providers=[]
     if request.app['fish_trial'].ready: providers.append('fish_live3')
     if c.get('ELEVENLABS_KEY'): providers.append('elevenlabs')
-    if gpt_live.ready(c): providers.append('gpt_live')
+    if gpt_live.ready(c):
+        providers.append('gpt_live')
+        if 'fish_live3' in providers and gpt_live.jarvis.configured(c):
+            providers.append('gpt_jarvis')
     return web.json_response({
         'profile': 'voice', 'protocol': 1, 'voice_providers': providers,
         'fish_available': 'fish_live3' in providers,
