@@ -310,9 +310,9 @@ final class NavigationTests: XCTestCase {
         XCTAssertFalse(FishVoiceTransport.acceptsNavigationFinal(isFinal:true,isOwner:false,version:1))
         XCTAssertFalse(FishVoiceTransport.acceptsNavigationFinal(isFinal:true,isOwner:true,version:nil))
     }
-    func testOnlyFishSupportsNavigation() {
+    func testPhoneNavigationProviders() {
         XCTAssertTrue(VoiceProvider.fish.supportsSpokenNavigation)
-        XCTAssertFalse(VoiceProvider.gptLive.supportsSpokenNavigation)
+        XCTAssertTrue(VoiceProvider.gptLive.supportsSpokenNavigation)
         XCTAssertFalse(VoiceProvider.elevenLabs.supportsSpokenNavigation)
     }
     @MainActor func testCoordinatorPromptHoldsResultsAndResumesOnlyAfterCompletion() async {

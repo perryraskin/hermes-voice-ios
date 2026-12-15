@@ -56,7 +56,8 @@ class Recording:
 
 
 class LiveActions:
-    def __init__(self, trial, zone):
+    def __init__(self, trial, zone, *, pipeline="jarvis"):
+        self.pipeline = pipeline
         local = timezone(zone)
         if not local:
             raise ValueError('Missing device time zone')
@@ -131,7 +132,7 @@ class LiveActions:
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})
         self.trial.report(self.sid, digest, {
-            'pipeline': 'jarvis', 'path': self.live_tool or kind,
+            'pipeline': self.pipeline, 'path': self.live_tool or kind,
             'final_ms': round((transcribed-started)*1000),
             'route_ms': round((time.monotonic()-transcribed)*1000)
         })

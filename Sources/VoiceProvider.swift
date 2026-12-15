@@ -7,7 +7,7 @@ enum VoiceProvider:String,CaseIterable,Identifiable {
     case elevenLabs="elevenlabs"
     case jarvis="gpt_jarvis"
     case gptLive="gpt_live"
-    var supportsSpokenNavigation: Bool { self == .fish || self == .jarvis }
+    var supportsSpokenNavigation: Bool { self == .fish || self == .jarvis || self == .gptLive }
     var id:String { rawValue }
     var name:String { switch self { case .fish:"Fish Audio";case .elevenLabs:"ElevenLabs";case .gptLive:"GPT Live · Meridian";case .jarvis:"GPT Live · Jarvis" } }
     static let preferenceKey="voiceProvider"

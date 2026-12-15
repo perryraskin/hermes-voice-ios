@@ -234,3 +234,63 @@ class LiveProtocolTests(AioHTTPTestCase):
         with patch('fish_trial.ask_model', return_value='{"intent":"directions"}'):
             with self.assertRaises(ValueError):
                 await gpt_live.check_direct_reply(None, {}, [], None)
+
+    async def test_meridian_uses_verified_phone_result_without_fish_synthesis(self):
+        await self.check_native_result(delegated=True)
+
+    async def test_native_audio_before_caption_cannot_bypass_verification(self):
+        await self.check_native_result(delegated=False)
+
+    async def check_native_result(self, delegated):
+        result = asyncio.get_running_loop().create_future()
+        audio = base64.b64encode(VOICE).decode()
+
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            for _ in range(2):
+                await socket.receive_json()
+            await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 120,
+                                    'delta': 'Unverified partial'})
+            if delegated:
+                for _ in range(2):
+                    await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
+                                            'delegation': {'id': 'd', 'target': 'client'}})
+            await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
+            result.set_result(await socket.receive_json())
+            await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
+            await socket.receive()
+            return socket
+
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        text = 'Will I need sunscreen in Miami tomorrow?'
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(gpt_live, 'needs_verification', return_value=True), \
+                 patch.object(jarvis, 'Speech') as fish, \
+                 patch.object(gpt_live, 'transcribe', return_value=text) as final, \
+                 patch('fish_trial.ask_model', return_value='{"intent":"weather","places":["Miami"],"question":"Will I need sunscreen tomorrow?"}'):
+                path = '/v1/live/stream?actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth) as socket:
+                    ready = await socket.receive_json(timeout=2)
+                    self.assertNotIn('jarvis', ready)
+                    route = '/v1/fish/sessions/' + ready['id']
+                    for i, data in enumerate((VOICE, QUIET), 1):
+                        await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
+                    for kind in ('interrupted', 'live_user_caption', 'action.final'):
+                        event = await socket.receive_json(timeout=3)
+                        self.assertEqual(event['type'], kind)
+                    self.assertEqual(event['text'], text)
+                    final.assert_awaited_once()
+                    body = {'id': event['id']}
+                    for payload in (body, dict(body, answer='High UV index.')):
+                        ack = await self.client.post(route+'/weather', headers=self.auth, json=payload)
+                        self.assertEqual(ack.status, 204)
+                    update = await asyncio.wait_for(result, 2)
+                    self.assertEqual(update['delegation_id'], 'd' if delegated else None)
+                    self.assertIn('High UV index.', update['content'])
+                    self.assertEqual((await socket.receive_json(timeout=2))['audio'], audio)
+                    fish.assert_not_called()

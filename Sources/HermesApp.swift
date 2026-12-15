@@ -302,10 +302,11 @@ enum CredentialStore {
             gptTask.stopPlayback = { [weak self] in self?.stopPlayback() }
         }
         let route = usingGPTLive ? "v1/live/stream" : "v1/stream"
-        do { var u = URLComponents(url:try baseURL().appendingPathComponent(route),resolvingAgainstBaseURL:false)!; u.scheme = "wss"; u.queryItems=[URLQueryItem(name:"audio",value:"pcm_24000")]; if usingJarvis {
+        do { var u = URLComponents(url:try baseURL().appendingPathComponent(route),resolvingAgainstBaseURL:false)!; u.scheme = "wss"; u.queryItems=[URLQueryItem(name:"audio",value:"pcm_24000")]; if usingGPTLive {
                 audioSequence = 0
+                if usingJarvis { u.queryItems?.append(URLQueryItem(name: "voice", value: "jarvis")) }
                 u.queryItems?.append(contentsOf: [
-                    URLQueryItem(name: "voice", value: "jarvis"),
+
                     URLQueryItem(name: "actions", value: "2"),
                     URLQueryItem(name: "timezone", value: TimeZone.autoupdatingCurrent.identifier)
                 ])
@@ -319,13 +320,13 @@ enum CredentialStore {
     }
     func handle(_ e: WireEvent) throws { guard active else { return }; switch e.type {
     case "ready":
-        if usingJarvis && (e.jarvis != true || e.id?.isEmpty != false) {
+        if usingGPTLive && ((e.jarvis == true) != usingJarvis || e.id?.isEmpty != false) {
             end()
             state = .failed
-            error = "The private host did not start Jarvis."
+            error = "The private host did not start the selected voice with phone actions."
             return
         }
-        if usingJarvis, let id = e.id {
+        if usingGPTLive, let id = e.id {
             let actions = FishVoiceTransport(session: self, host: try baseURL(), credential: token)
             actions.attachActions(id: id)
             liveActions = actions
@@ -338,7 +339,7 @@ enum CredentialStore {
     case "text": guard e.turn == turn else { return }; if entries.last?.role == "Hermes" { entries[entries.count-1].text += " " + (e.text ?? "") } else { entries.append(.init(role:"Hermes",text:e.text ?? "")) }
     case "text_delta": guard e.turn == turn else { return };if entries.last?.role == "Hermes" { entries[entries.count-1].text += e.text ?? "" } else { entries.append(.init(role:"Hermes",text:e.text ?? "")) }
     case "audio": guard e.turn == turn, let s=e.audio,let d=Data(base64Encoded:s) else { return }; audioQueue.append(d); try playNext()
-    case "pcm_audio": guard (!usingJarvis || (recognitionReady && !navigationAudio.suspended)), !gptTask.isolatesAudio, e.turn == turn,let s=e.audio,let d=Data(base64Encoded:s),!d.isEmpty else { return };pcmRemainder.append(d);let count=pcmRemainder.count & ~1;if count > 0 { pcmQueue.append(Data(pcmRemainder.prefix(count)));pcmRemainder.removeFirst(count);playPCM() }
+    case "pcm_audio": guard (!usingGPTLive || (recognitionReady && !navigationAudio.suspended)), !gptTask.isolatesAudio, e.turn == turn,let s=e.audio,let d=Data(base64Encoded:s),!d.isEmpty else { return };pcmRemainder.append(d);let count=pcmRemainder.count & ~1;if count > 0 { pcmQueue.append(Data(pcmRemainder.prefix(count)));pcmRemainder.removeFirst(count);playPCM() }
     case "live_user_caption", "live_assistant_caption":
         guard let text=e.text else { return }
         let role=e.type == "live_user_caption" ? "You" : "Hermes"

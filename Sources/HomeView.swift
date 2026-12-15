@@ -176,8 +176,8 @@ struct SettingsView: View {
         }
         Section("Private connection") { if !session.error.isEmpty { Text(session.error).font(.footnote).foregroundStyle(.orange) }; TextField("https://your-host.tailnet.ts.net:port",text:$session.host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityLabel("Private host URL"); SecureField("Device credential",text:$session.token).accessibilityLabel("Device credential"); Button("Test connection") { session.save(); Task { await session.testConnection() } }; Label(session.connected ? "Connected to Hermes Voice":"Not connected",systemImage:session.connected ? "checkmark.circle":"network") }
         Section { NavigationLink("Calls & attention") { AttentionSettingsView() } }
-        Section("Voice") { Text("Jarvis and Fish Audio support Maps, weather, reminders and lights.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
-            Text("Meridian is used for conversations you start. Incoming calls use the existing voice engines.").font(.footnote).foregroundStyle(.secondary)
+        Section("Voice") { Text("Both GPT Live voices and Fish Audio support Maps, weather, reminders and lights.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
+            Text("Meridian streams voice directly from OpenAI for conversations you start. Incoming calls use the existing voice engines.").font(.footnote).foregroundStyle(.secondary)
         } else if voiceProvider == VoiceProvider.jarvis.rawValue {
             Text("Ask for directions, weather, reminders or lights as you talk. OpenAI hears your audio and verifies spoken requests. Fish Audio voices the replies.")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -186,7 +186,7 @@ struct SettingsView: View {
                 LabeledContent("Fish Audio voice", value: fishVoiceName.isEmpty ? "Agent default" : fishVoiceName)
             }.disabled(session.active)
         }
-        if voiceProvider == VoiceProvider.fish.rawValue || voiceProvider == VoiceProvider.jarvis.rawValue {
+        if VoiceProvider(rawValue: voiceProvider)?.supportsSpokenNavigation == true {
             WeatherLocationPermission()
             ReminderPermission()
             WeatherAttributionLink()
