@@ -194,3 +194,18 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertIn('Test project', reply['content'])
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()
+
+
+class ActivityTests(IsolatedAsyncioTestCase):
+    def test_relative_days_follow_local_briefing_across_midnight(self):
+        from datetime import datetime, timedelta
+        from live_context import activity_snapshot
+
+        now = datetime(2026, 12, 15, 23, 50).astimezone()
+        row = dict(thread='private', title='Test project', status='completed', project='Demo',
+                   updated=now.strftime('%a 5:50 PM'))
+        data = dict(generated=now.isoformat(), jobs=[row])
+        self.assertEqual(activity_snapshot(data, now.date())['recent_T3_jobs'][0]['updated'], 'today 5:50 PM')
+        later = activity_snapshot(data, now.date() + timedelta(days=1))['recent_T3_jobs'][0]
+        self.assertEqual(later['updated'], 'yesterday 5:50 PM')
+        self.assertNotIn('thread', later)

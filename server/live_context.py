@@ -1,5 +1,6 @@
 """Read-only, bounded context for GPT Live client delegations."""
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROUTING = """For GPT Live, these additional capabilities are available:
@@ -11,18 +12,31 @@ Use the regular phone intents for Maps, reminders, weather and lights, including
 For ordinary conversation return {"intent":"none"}."""
 
 
+def activity_snapshot(briefing, today):
+    # The host briefing covers 48 hours and labels updates in the host's local timezone.
+    generated = datetime.fromisoformat(briefing['generated']).astimezone()
+    dates = {day.strftime('%a'): day for day in
+             (generated.date() - timedelta(days=i) for i in range(3))}
+    jobs = []
+    for row in briefing['jobs'][:12]:
+        day, clock = row['updated'].split(' ', 1)
+        date = dates[day]
+        label = 'today' if date == today else 'yesterday' if date == today - timedelta(days=1) else date.isoformat()
+        job = {k: str(row[k])[:120] for k in ('project', 'title', 'status')}
+        jobs.append(dict(job, updated=label + ' ' + clock[:12]))
+    return {'today': today.isoformat(), 'snapshot_time': generated.isoformat(), 'recent_T3_jobs': jobs}
+
+
 def lookup(kind, config):
     home = Path.home() / '.hermes/profiles/voice'
     try:
         if kind == 'activity' and config.get('VOICE_DIRECT_T3_ENABLED') is True:
             path = Path(config.get('VOICE_BRIEFING_JSON', home / 'briefing/briefing.json'))
             briefing = json.loads(path.read_text())
-            jobs = [{k: str(row[k])[:120] for k in ('project', 'title', 'status', 'updated')}
-                    for row in briefing['jobs'][:12]]
-            return {'snapshot_time': briefing['generated'], 'recent_T3_jobs': jobs}
+            return activity_snapshot(briefing, datetime.now().date())
         if kind == 'memory':
             return {'voice_memory': [(home / 'memories' / name).read_text()[:1500]
                                      for name in ('MEMORY.md', 'USER.md')]}
-    except (OSError, KeyError, TypeError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
         pass
     return {'unavailable': kind}
