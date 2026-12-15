@@ -321,6 +321,11 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
     processing_action = False
     speech = jarvis.Speech(device, http, config) if use_jarvis else None
     session_id = 'voice-' + str(uuid.uuid4())
+    log = logging.getLogger('hermes.voice.requests')
+    engine = 'jarvis' if use_jarvis else 'meridian'
+    counters = dict(mic=0, nonzero=0, input_captions=0, output_captions=0, upstream_audio=0,
+                    native_sent=0, verified_routes=0)
+    log.info('live started voice=%s actions=%s', engine, actions is not None)
     history = deque(maxlen=240)
     context_history = deque(maxlen=240)
     job = None
@@ -523,6 +528,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             elif kind == 'audio' and not muted and capture is None and preview is None:
                 pcm = decode_pcm(event.get('audio'))
                 if pcm:
+                    counters['mic'] += 1
+                    counters['nonzero'] += int(any(pcm))
                     if actions:
                         actions.recording.append(pcm, event.get('sequence'))
                     await upstream.send_json({'type': 'session.input_audio.append', 'audio': event['audio']})
@@ -620,19 +627,19 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             if event is None:
                 continue
             kind = event['type']
+            if kind == 'session.output_audio.delta':
+                counters['upstream_audio'] += 1
             if (actions and not speech and owner_speaking and not processing_action
                     and not muted and capture is None and preview is None
                     and kind in ('session.output_audio.delta', 'session.output_transcript.delta')):
                 # Audio sometimes precedes captions. Gate both before a direct reply can play.
                 if kind == 'session.output_audio.delta' and not any(decode_pcm(event.get('delta')) or b''):
                     continue
-                # A previous answer can keep streaming over a new microphone turn.
-                # Do not consume or reset the recording while speech is still arriving.
-                if actions.recording.voiced and not actions.recording.quiet:
-                    continue
-                revision = actions.recording.revision
+                # Mic energy changes on every noisy frame, even during a valid reply.
+                # Keep the recording checks in LiveActions.handle for tool authorization.
+                version = capture_version
                 verify = await needs_verification(http, config, reference_turns(context_history))
-                if muted or revision != actions.recording.revision:
+                if muted or version != capture_version:
                     continue
                 owner_speaking = False
                 if verify:
@@ -655,12 +662,14 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                             round((time.monotonic()-last_caption)*1000))
                         last_caption = None
                     await device.send_json({'type': 'pcm_audio', 'audio': audio})
+                    counters['native_sent'] += 1
             elif kind in ('session.input_transcript.delta', 'session.output_transcript.delta'):
                 role = 'user' if kind == 'session.input_transcript.delta' else 'assistant'
                 start, end, delta = event.get('start_ms'), event.get('end_ms'), event.get('delta')
                 if (type(end) is not int or (start is not None and type(start) is not int) or
                         not isinstance(delta, str) or (role == 'user' and muted)):
                     continue
+                counters['input_captions' if role == 'user' else 'output_captions'] += 1
                 history.append((role, start, end, delta if role == 'user' else ''))
                 if capture is None and preview is None:
                     if actions and not speech:
@@ -764,6 +773,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 recent.pop()
             reference = reference_turns(recent)
             try:
+                counters['verified_routes'] += 1
                 answer = await actions.handle(device, lambda pcm: transcribe(http, config, pcm))
                 if muted or version != capture_version:
                     return
@@ -851,6 +861,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
         for task in done:
             task.result()
     finally:
+        log.info('live closed voice=%s delegations=%d %s', engine, len(seen),
+                 ' '.join(f'{key}={value}' for key, value in counters.items()))
         updates_enabled = False
         if job is not None and not job_is_assignment:
             workers.append(job)

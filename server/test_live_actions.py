@@ -294,3 +294,33 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertIn('High UV index.', update['content'])
                     self.assertEqual((await socket.receive_json(timeout=2))['audio'], audio)
                     fish.assert_not_called()
+
+    async def test_native_reply_survives_continuous_mic_energy(self):
+        # Voice activity on the mic is not a new transcript or authority to act.
+        audio = base64.b64encode(VOICE).decode()
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 200,
+                                    'delta': 'Explain how rainbows form.'})
+            await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
+            await socket.receive()
+            return socket
+
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(gpt_live, 'needs_verification', return_value=False) as check, \
+                 patch.object(gpt_live, 'transcribe') as transcribe:
+                path = '/v1/live/stream?actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth) as socket:
+                    await socket.receive_json()
+                    await socket.send_json(dict(type='audio', sequence=1, audio=audio))
+                    for kind in ('interrupted', 'live_user_caption', 'pcm_audio'):
+                        self.assertEqual((await socket.receive_json(timeout=1))['type'], kind)
+                    check.assert_awaited_once()
+                    transcribe.assert_not_awaited()
