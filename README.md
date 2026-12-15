@@ -2,6 +2,16 @@
 
 A minimal native iPhone and CarPlay voice client for a dedicated [Hermes Agent](https://github.com/NousResearch/hermes-agent) profile. Connect to a private host over Tailscale and choose a supported speech provider. Incoming agent calls use CallKit and PushKit; no phone number is required.
 
+## Speaking avatar experiment
+
+On this branch, start **Talk** on iPhone to see the avatar. Turn off **Settings → Speaking avatar** to restore the waveform. Reduce Motion also uses the waveform. CarPlay and Apple Watch are unchanged.
+
+The phone sends only agent playback samples from LiveKit or the PCM output tap to a bundled WebKit view. The view runs [HeadAudio](https://github.com/met4citizen/HeadAudio) locally to estimate English speech shapes and renders them on [Visi](https://github.com/joshkim456/visi). No camera, new service, or extra permissions are required. The classifier can miss consonants. The legacy compressed audio path has no PCM tap and cannot animate speech. The avatar discards pending audio when speaking ends.
+
+The app includes the generated HTML with both MIT notices. To regenerate after editing the renderer, run `bash Avatar/build.sh` with Git, Python 3, Node and npm installed. The script fetches pinned revisions and bundles the model and code. Normal Xcode builds use the checked-in file.
+
+For a listening check, ask Hermes to say “Peter bought me five blue balloons” and interrupt mid-sentence. Look for closed lips on P and B, rounded vowels, and a prompt return to listening. Compare with the waveform on the same audio route.
+
 <p align="center">
   <img src="docs/images/ready.png" width="30%" alt="Hermes ready to start a conversation" />
   <img src="docs/images/conversation.png" width="30%" alt="Hermes listening with waveform, transcript preview, mute and end controls" />

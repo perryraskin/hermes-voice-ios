@@ -7,6 +7,8 @@ import WeatherKit
 private let sage = Color(red:0.79,green:0.91,blue:0.74)
 private let surface = Color(red:0.063,green:0.078,blue:0.071)
 struct HomeView: View {
+    @AppStorage("speakingPortrait") private var portrait = true
+    @State private var portraitFailed = false
     @EnvironmentObject var session: VoiceSession
     @Environment(\.scenePhase) private var scenePhase
     @State private var settings=false
@@ -22,8 +24,13 @@ struct HomeView: View {
                 VStack(spacing:0) {
                     header
                     Spacer(minLength:30)
-                    VoiceWave(state:session.state,muted:session.muted,input:session.level,output:session.playbackLevel)
-                        .padding(.top,28)
+                    if portrait && !reduceMotion && !portraitFailed && scenePhase == .active {
+                        Portrait(audio: session.portraitAudio, state: session.state, level: session.playbackLevel, failed: $portraitFailed)
+                            .frame(width: 204, height: 204).accessibilityHidden(true)
+                    } else {
+                        VoiceWave(state:session.state,muted:session.muted,input:session.level,output:session.playbackLevel)
+                            .padding(.top,28)
+                    }
                     VStack(spacing:12) {
                         Text(session.label).font(.system(size:stateSize,weight:.medium,design:.rounded)).tracking(-0.7)
                             .contentTransition(.opacity)
@@ -150,11 +157,17 @@ struct TranscriptView: View {
     }
 }
 struct SettingsView: View {
+    @AppStorage("speakingPortrait") private var portrait = true
     @AppStorage(FishVoice.nameKey) private var fishVoiceName = ""
     @AppStorage(VoiceProvider.preferenceKey) private var voiceProvider=VoiceProvider.preferred.rawValue
     @EnvironmentObject var session:VoiceSession
     @Environment(\.dismiss) var dismiss
     var body:some View { NavigationStack { Form {
+        Section {
+            Toggle("Speaking avatar", isOn: $portrait)
+        } footer: {
+            Text("Estimates mouth shapes from English speech on this iPhone. Turn off or use Reduce Motion for the waveform.")
+        }
         Section("Private connection") { if !session.error.isEmpty { Text(session.error).font(.footnote).foregroundStyle(.orange) }; TextField("https://your-host.tailnet.ts.net:port",text:$session.host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityLabel("Private host URL"); SecureField("Device credential",text:$session.token).accessibilityLabel("Device credential"); Button("Test connection") { session.save(); Task { await session.testConnection() } }; Label(session.connected ? "Connected to Hermes Voice":"Not connected",systemImage:session.connected ? "checkmark.circle":"network") }
         Section { NavigationLink("Calls & attention") { AttentionSettingsView() } }
         Section("Voice") { Text("Spoken directions are available with Fish Audio. GPT Live does not open Maps.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
