@@ -4,7 +4,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 ROUTING = """For GPT Live, these additional capabilities are available:
-For questions about recent work, today's activity, T3 threads or job status return {"intent":"activity"}.
+For a general recap of work today (including T3), return {"intent":"today"}.
+For other questions about recent work, specific T3 threads or job status return {"intent":"activity"}.
 For questions requiring remembered preferences or personal facts return {"intent":"memory"}.
 For a concrete request to assign background work, return {"intent":"draft"}. This only proposes work.
 Never draft for a question, hypothetical, cancellation, acknowledgement or a supported phone action.
@@ -40,3 +41,13 @@ def lookup(kind, config):
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         pass
     return {'unavailable': kind}
+
+
+def today_summary(snapshot):
+    if 'recent_T3_jobs' not in snapshot:
+        return "I couldn't read the T3 briefing."
+    jobs = [job for job in snapshot['recent_T3_jobs'] if job['updated'].startswith('today ')]
+    if not jobs:
+        return "I don't see updates from today in the latest T3 briefing."
+    items = [f"{job['title']} ({job['status']})" for job in jobs[:2]]
+    return "Today's latest T3 updates include " + ' and '.join(items) + '.'

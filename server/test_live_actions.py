@@ -209,3 +209,6 @@ class ActivityTests(IsolatedAsyncioTestCase):
         later = activity_snapshot(data, now.date() + timedelta(days=1))['recent_T3_jobs'][0]
         self.assertEqual(later['updated'], 'yesterday 5:50 PM')
         self.assertNotIn('thread', later)
+        from live_context import today_summary
+        self.assertIn('Test project', today_summary(activity_snapshot(data, now.date())))
+        self.assertNotIn('Test project', today_summary(activity_snapshot(data, now.date() + timedelta(days=1))))
