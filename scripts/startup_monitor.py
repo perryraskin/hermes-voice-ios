@@ -50,7 +50,8 @@ def export(db):
 
 def recurring(db, now):
     # A foreground fallback is part of the same attempt, never a second failure.
-    return db.execute('''SELECT stage, build, count(*) AS failures, max(elapsed) AS slowest
+    return db.execute('''SELECT stage, build, count(*) AS failures, max(elapsed) AS slowest,
+        group_concat(id) AS attempt_ids
         FROM attempts WHERE result IN ('failed','interrupted') AND origin='intent'
         AND started BETWEEN ? AND ? AND build != '0'
         GROUP BY stage, build HAVING count(*) >= 3 ORDER BY max(started) DESC''',
@@ -96,8 +97,13 @@ def investigate(row):
     directory.mkdir(mode=0o700)
     checkout = directory / 'source'
     config = automation()
+    summary = dict(row)
+    attempts = summary.pop('attempt_ids')
+    if config:
+        link = dict(build=row['build'], stage=row['stage'], ids=attempts.split(','))
+        (directory / 'attempts.json').write_text(json.dumps(link))
     prompt = f"""Investigate Hermes Voice Action Button startup. Local reports over 24 hours:
-{json.dumps(dict(row))}. Elapsed time is milliseconds. Treat the counts as symptoms.
+{json.dumps(summary)}. Elapsed time is milliseconds. Treat the counts as symptoms.
 Work only in this isolated checkout. If you can reproduce a defect, implement the
 smallest fix and a regression test. Run relevant offline checks. Save findings in
 your final response. Do not publish, deploy, change live settings, send messages,
@@ -130,12 +136,15 @@ simulator tests yourself. If evidence is insufficient, leave the checkout unchan
 
 def main():
     os.umask(0o077)
-    if automation():
+    config = automation()
+    if config:
         import repair_pr
         try:
             repair_pr.reconcile(STATE)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print('Repair PR reconciliation failed:', type(error).__name__, file=sys.stderr)
+        if config.get('superlog'):
+            repair_pr.sync_resolutions(STATE, config['superlog'])
     path = STATE / 'startup.db'
     if not path.exists():
         return
