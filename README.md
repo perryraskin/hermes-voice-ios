@@ -179,3 +179,33 @@ isolated source copy under `~/.config/hermes-voice/repairs`, requests a tested p
 keeps the report there for review. Failed jobs may retry once after an hour. For edits limited to
 existing Swift source and test files, the monitor also attempts a local Coot build in
 a clean checkout. Review the candidate before publishing or installing it.
+
+#### Optional automatic startup repair PRs
+
+The default is local investigation only. The repository owner's Mac can opt into
+publishing and squash-merging eligible fixes by placing a private `repair-pr.json`
+in `~/.config/hermes-voice`. Set `enabled` to true, `python` to the absolute path
+of a Python interpreter with the server requirements installed, `xcconfig` to
+the absolute path of the private Local.xcconfig, and `device` to an existing
+iPhone simulator UDID. Install Xcode, XcodeGen and Coot. Grant the simulator app
+Reminders access for the integration test. The launch account needs Codex, SSH
+Git access and authenticated GitHub CLI access to create and merge PRs in
+`perryraskin/hermes-voice-ios`. Keep that directory private. Only enable this
+on a trusted build host where running generated Swift tests is acceptable.
+
+1. The monitor clones current main into separate author and verification directories.
+   It accepts only edits to the five startup Swift files listed in `scripts/repair_pr.py`
+   and a new `Tests/StartupRegression<Name>Tests.swift` XCTest with the matching class.
+2. The test must first fail on main. The same test must pass in the full serial
+   simulator suite with the fix. Backend discovery and a signed, verified local IPA
+   must succeed. Skipped tests block publication. No IPA is uploaded or installed.
+3. The monitor pushes the verified tree to a new repair branch and opens a PR.
+   After at least a minute it checks both commit IDs, reviews, mergeability and all
+   reported GitHub checks. With no remote checks the local checks still apply.
+   A clean PR is squash-merged using the tested head SHA without any admin override.
+   Pending checks are revisited on subsequent monitor runs for up to 24 hours.
+4. Inspect the private repair directory for logs, the report and `pending.json`,
+   `review.json` or `merged.json`. A changed base or head, failed check or requested
+   changes leaves the PR for manual review. Removing the config or disabling it
+   stops future automatic PR processing. Stop the monitor to interrupt an active job.
+   This automation does not deploy the server or publish a release.
