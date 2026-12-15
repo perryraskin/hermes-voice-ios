@@ -8,6 +8,7 @@ from aiohttp.test_utils import AioHTTPTestCase,TestServer
 from fish_events import FishSpeech
 from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_UNDELIVERED, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
+import quick_voice
 import voice_actions
 class FishCallbackTests(AioHTTPTestCase):
     async def get_application(self):
@@ -31,6 +32,10 @@ class FishCallbackTests(AioHTTPTestCase):
                         reply = await reply
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': reply}}]})
+                if question.startswith(quick_voice.DRAFT):
+                    self.cloud_history = json.loads(question.rsplit('\n\n', 1)[-1])
+                    return web.json_response({'choices': [{'finish_reason': 'stop',
+                        'message': {'content': self.cloud_answer}}]})
                 if question.startswith(voice_actions.RECOVERY_PROMPT):
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': 'Hello from the read-only fallback.'}}]})
@@ -128,7 +133,7 @@ class FishCallbackTests(AioHTTPTestCase):
 
     async def test_quick_draft_does_not_delay_full_reply(self):
         self.quick_mode()
-        with patch('quick_voice.draft', lambda _: asyncio.sleep(10)):
+        with patch('quick_voice.draft', lambda *_: asyncio.sleep(10)):
             response = await asyncio.wait_for(self.send(), 1)
             self.assertEqual(await self.said(response), 'Hello from Hermes.')
         self.assertEqual(self.executions, 1)
@@ -144,10 +149,23 @@ class FishCallbackTests(AioHTTPTestCase):
             self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
             draft.assert_not_awaited()
 
+    async def test_quick_uses_tool_blocked_cloud_and_independent_review(self):
+        self.quick_mode()
+        self.cloud_answer = 'Good afternoon!'
+        self.assertEqual(await self.said(await self.send()), self.cloud_answer)
+        self.assertEqual(self.cloud_history[-1], self.body()['messages'][-1])
+        self.assertEqual(self.executions, 0)
+        fields = json.loads(self.bridge.db.execute('SELECT fields FROM fish_timing').fetchone()[0])
+        self.assertEqual(fields['pipeline'], 'cloud')
+        self.assertEqual(fields['draft'], 'approved')
+
     async def test_quick_rejected_review_falls_back(self):
         self.quick_mode()
-        with patch('quick_voice.complete', AsyncMock(side_effect=['I sent it.', 'BLOCK'])):
+        self.cloud_answer = 'I sent it.'
+        with patch('voice_tasks.screen_reply', AsyncMock(
+                side_effect=[voice_tasks.REPLY_FALLBACK, 'Hello from Hermes.'])) as review:
             self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
+            self.assertEqual(review.await_count, 2)
         self.assertEqual(self.executions, 1)
 
     async def test_navigation_is_read_from_meaning_not_a_fixed_phrase(self):

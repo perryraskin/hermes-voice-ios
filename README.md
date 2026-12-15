@@ -227,14 +227,14 @@ new manual Fish Audio conversations. Turn it off before starting another convers
 to compare with the regular Hermes path. Incoming attention calls and GPT Live are unchanged.
 
 Deploy both the transport and Fish callback with the same trial database and
-`quick_voice.py`. With voice tasks enabled, the transport warms an optional local
-OpenAI-compatible endpoint at `http://127.0.0.1:8000/v1/chat/completions`
-(model `qwen3.6-35b-a3b-64k`) at session setup. After final speech verification,
-the callback can send up to five recent messages (1,800 characters total) to that
-local model for a short tool-free draft and a separate review while the regular
-cloud router runs. Only an approved reply ready by a no-action verdict can be used.
-Slow or unavailable local inference falls back automatically. Cloud routing still
-receives the conversation. This mode does not enable offline use.
+`quick_voice.py`. With voice tasks enabled and final speech verified, the callback
+asks the configured cloud Hermes model for a tool-free draft while the action router
+works. It sends up to five recent messages (1,800 characters total). A separate cloud
+review must approve the draft and the router must return no action for the current turn.
+Action delivery never waits for a draft. For ordinary questions an in-progress review
+can finish within a bounded budget. Missing or rejected drafts use the regular assistant.
+This can add cloud requests even when a draft is discarded. No local inference service
+is used. Existing test builds use this same cloud path after the host update.
 
 The test app requests timing collection in both modes. Inspect `fish_timing.fields`
 in the trial database or the local Superlog `voice-turn` scope. Compare `path`,

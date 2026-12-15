@@ -377,8 +377,6 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if navigation_version:
             self.db.execute('UPDATE fish_sessions SET navigation_version=?,weather_version=?,reminder_version=?,lights_version=?,timezone=? WHERE id=?',
                             (navigation_version,weather_version,reminder_version,lights_version,zone.key if zone else None,sid));self.db.commit()
-        if not call and navigation_version == 2 and data.get('quick_voice') == '1' and self.config.get('VOICE_TASKS_ENABLED'):
-            self.background_job(quick_voice.warm())
         payload={'agent_id':self.config['FISH_AGENT_ID'],'end_user_id':'hermes-owner','timezone':zone.key if zone else 'America/New_York','record_audio':False,'tool_events':False,'llm_extra_body':{'bridge_session':sid}}
         overrides = {}
         if voice_id is not None:
@@ -1124,7 +1122,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             'SELECT navigation_version,call_id,weather_version,reminder_version,lights_version FROM fish_sessions WHERE id=?',(sid,)).fetchone()
         intent = {'intent': 'none'}
         mode = self.db.execute('SELECT enabled FROM fish_speed WHERE session=?',(sid,)).fetchone()
-        trace = dict(callback_ms=round(1000*(received-speech.finished_at)), lookup_ms=lookup_ms,
+        trace = dict(pipeline='cloud', callback_ms=round(1000*(received-speech.finished_at)), lookup_ms=lookup_ms,
                      path='standard', enabled=bool(mode and mode[0]))
         if (navigation in (1, 2) or self.handoffs_enabled(sid)) and not call:
             # The contextual app matches every action against its exact latest
@@ -1136,16 +1134,28 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                     and not self.navigation_options(sid)
                     and not self.db.execute('SELECT 1 FROM fish_pending_handoff WHERE session=?', (sid,)).fetchone()
                     and not self.db.execute('SELECT 1 FROM fish_navigation WHERE session=? AND digest=?', key).fetchone()):
-                candidate = self.background_job(quick_voice.attempt(history, trace))
+                generated = asyncio.Event()
+                candidate = self.background_job(quick_voice.attempt(self.config, history, trace, ask_model, generated))
             route_start = time.monotonic()
             try:
                 intent = await self.navigation_turn(sid,digest,history,weather_enabled=bool(weather),reminder_enabled=bool(reminder),
                                                     lights_enabled=lights == 2,contextual=navigation == 2)
+                trace['route_ms'] = round(1000*(time.monotonic()-route_start))
+                # A cloud draft may finish just after classification. Bound that
+                # grace period separately so a stalled model costs at most 200 ms.
+                if candidate and intent['intent'] == 'none' and self.current_owner_turn(*key):
+                    deadline = min(started + 4.25, time.monotonic() + 1.5)
+                    if not generated.is_set() and deadline > time.monotonic():
+                        try:
+                            await asyncio.wait_for(generated.wait(), min(.2, deadline - time.monotonic()))
+                        except asyncio.TimeoutError:
+                            pass
+                    if trace.get('draft') in ('reviewing', 'approved'):
+                        await asyncio.wait({candidate}, timeout=max(0, deadline - time.monotonic()))
             finally:
                 if candidate and not candidate.done():
                     candidate.cancel()
                     trace['draft'] = 'late'
-            trace['route_ms'] = round(1000*(time.monotonic()-route_start))
             if mode:
                 if not self.current_owner_turn(*key):
                     return await self.speak(request, '')
