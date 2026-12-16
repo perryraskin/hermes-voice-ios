@@ -8,6 +8,7 @@ from collections import deque
 
 from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
+from live_context import READS
 from voice_actions import timezone
 
 
@@ -19,9 +20,11 @@ class Recording:
     def __init__(self):
         self.sequence = 0
         self.revision = 0
+        self.turn_revision = 0
         self.reset()
 
     def reset(self):
+        self.turn_revision += 1
         self.pcm = bytearray()
         self.quiet = 0
         self.voiced = 0
@@ -125,6 +128,7 @@ class LiveActions:
             if recording.failure == 'no_quiet_end':
                 return "I couldn't tell where you stopped speaking. Please repeat that and pause at the end."
             return "I couldn't verify the complete recording. Could you repeat that?"
+        turn_revision = recording.turn_revision
         captured = time.monotonic()
         for attempt in range(2):
             try:
@@ -139,7 +143,7 @@ class LiveActions:
                          self.pipeline, type(error).__name__, status, retry)
                 if not retry:
                     return "I couldn't transcribe that reliably. Could you repeat it?"
-        if revision != recording.revision:
+        if recording.invalid or turn_revision != recording.turn_revision:
             self.superseded = True
             return ''
         transcribed = time.monotonic()
@@ -152,12 +156,23 @@ class LiveActions:
         verdict = await self.trial.navigation_turn(self.sid, digest, [*self.history, turn],
                                                    weather_enabled=True, reminder_enabled=True,
                                                    lights_enabled=self.lights, contextual=True)
-        if self.active != digest or revision != recording.revision:
-            self.superseded = revision != recording.revision
+        # The microphone stays open during the network round trip. A loud
+        # frame alone cannot distinguish background noise from a correction.
+        # Only finalized, read-only requests can tolerate that ambiguity.
+        kind = verdict['intent']
+        read_only = (kind == 'weather' or
+                     (kind == 'none' and verdict.get('live_tool') in (*READS, 'analysis', None)))
+        changed = (recording.invalid or turn_revision != recording.turn_revision or
+                   (not read_only and revision != recording.revision))
+        if revision != recording.revision or changed:
+            LOG.info('live verification voice=%s kind=%s invalid=%s new_words_or_reset=%s energy_only_accepted=%s',
+                     self.pipeline, kind, recording.invalid, turn_revision != recording.turn_revision,
+                     read_only and not changed and self.active == digest)
+        if self.active != digest or changed:
+            self.superseded = changed
             self.invalidate()
             return ''
         self.history.append(turn)
-        kind = verdict['intent']
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})
         self.trial.report(self.sid, digest, {

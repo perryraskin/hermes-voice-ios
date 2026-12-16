@@ -63,6 +63,7 @@ class ActionTests(IsolatedAsyncioTestCase):
 
         async def finalize(pcm):
             self.recording.append(VOICE, 3)
+            self.recording.turn_revision += 1
             return 'Get directions to the museum'
 
         self.assertEqual(await self.actions.handle(self.device, finalize), '')
@@ -74,6 +75,42 @@ class ActionTests(IsolatedAsyncioTestCase):
         full.assert_awaited_once_with((VOICE + QUIET) * 2)
         self.assertFalse(self.actions.superseded)
         self.device.send_json.assert_not_awaited()
+
+    async def test_noise_cannot_authorize_write(self):
+        self.heard()
+        async def finalize(pcm):
+            self.recording.append(VOICE, 3)
+            return 'Navigate to the park'
+        with patch('fish_trial.ask_model', return_value='{"intent":"directions","destination":"park"}'):
+            self.assertEqual(await self.actions.handle(self.device, finalize), '')
+        self.assertTrue(self.actions.superseded)
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
+    async def test_weather_survives_energy_but_not_new_words_or_missing_frames(self):
+        self.heard()
+        mode = 'words'
+        async def classify(*args):
+            self.recording.append(VOICE, 4 if mode == 'gap' else 3)
+            if mode == 'words':
+                self.recording.turn_revision += 1
+            return '{"intent":"weather","places":["Denver"],"question":"Will it snow?"}'
+        async def accept(event):
+            self.assertEqual(event['type'], 'action.final')
+            self.assertEqual(event['text'], 'Will it snow in Denver?')
+        self.device.send_json.side_effect = accept
+        for mode in ('words', 'gap', 'noise'):
+            if mode != 'words':
+                self.recording.reset()
+                self.recording.sequence = 0
+                self.heard()
+            with patch('fish_trial.ask_model', side_effect=classify), \
+                 patch.object(self.trial, 'navigation_delivery', return_value='received'):
+                await self.actions.handle(self.device, AsyncMock(return_value='Will it snow in Denver?'))
+            self.assertEqual(self.actions.superseded, mode != 'noise')
+            if mode != 'noise':
+                self.device.send_json.assert_not_awaited()
+        self.device.send_json.assert_awaited_once()
 
     async def test_correction_reaches_router_intact(self):
         self.heard()

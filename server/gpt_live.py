@@ -655,7 +655,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         if not any(c.isalnum() for c in delta):
                             continue
                         if actions:
-                            if not owner_speaking:
+                            actions.recording.turn_revision += 1
+                            if not owner_speaking or processing_action:
                                 actions.invalidate()
                                 if not speech:
                                     await device.send_json({'type': 'interrupted'})
@@ -787,10 +788,10 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     await show_proposal(text, task, reference)
                     return
                 if tool in live_context.READS:
-                    revision = actions.recording.revision
+                    revision = actions.recording.turn_revision
                     data = await asyncio.to_thread(live_context.search_commentary, tool, config,
                                                    actions.search, actions.zone)
-                    if muted or version != capture_version or revision != actions.recording.revision:
+                    if muted or version != capture_version or actions.recording.invalid or revision != actions.recording.turn_revision:
                         return
                     if speech:
                         await speech.interrupt()
@@ -907,9 +908,10 @@ async def stream(request):
                              'without delegating first, even if the user requests a short answer.')
     if voice:
         instructions += (' ' + voice['prompt'] +
-                         ' Speak about 15 percent faster than your usual pace. Keep a lively, connected '
-                         'conversational rhythm with short pauses, clear diction and the same warm tone. '
-                         'Start with the answer and keep everyday replies brief.')
+                         ' Use rapid, energetic delivery, much faster than normal, like a professional '
+                         'radio announcer fitting a short time slot. Link words fluidly without pausing '
+                         'between clauses. Keep the same British accent, warm timbre and clear diction. '
+                         'Answer directly and concisely.')
     capture_enabled = request.query.get('task_capture') == '2' and task_capture_enabled(config)
     device = web.WebSocketResponse(max_msg_size=256 * 1024, heartbeat=20)
     await device.prepare(request)
