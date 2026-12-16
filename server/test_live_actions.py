@@ -259,6 +259,88 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertIn('Full audio', full.await_args.args[2])
         self.assertEqual(finalize.await_args.args[0], VOICE + QUIET + QUIET)
 
+    async def test_resumed_read_starts_over_with_full_audio(self):
+        self.heard()
+        text = 'Compare both designs, including cost'
+        http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))
+        finalize = AsyncMock(side_effect=['Compare', text])
+        self.actions.prepare_read(http, finalize, 'Compare', [])
+        await asyncio.sleep(.01)
+        self.recording.append(VOICE, 3)
+        self.recording.append(QUIET, 4)
+        self.actions.prepare_read(http, finalize, text, [])
+        self.assertFalse(self.actions.restarted_read)
+        self.recording.turn_revision += 1
+        self.actions.prepare_read(http, finalize, 'Compare.', [])
+        self.assertFalse(self.actions.restarted_read)
+        self.actions.prepare_read(http, finalize, text, [])
+        self.assertTrue(self.actions.restarted_read)
+        await asyncio.sleep(.01)
+        with patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, finalize, caption=text, http=http)
+        full.assert_not_called()
+        self.assertEqual(finalize.await_count, 2)
+        self.assertEqual(finalize.await_args.args[0], (VOICE + QUIET) * 2)
+        self.assertEqual(self.actions.live_tool, 'analysis')
+        await self.actions.discard_read(reset=True)
+        self.assertFalse(self.actions.retired_reads)
+        self.assertFalse(self.actions.restarted_read)
+
+    async def test_superseded_attempt_can_prepare_during_settling(self):
+        self.heard()
+        http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))
+        finalize = AsyncMock(return_value='Compare all three')
+        self.actions.prepare_read(http, finalize, 'Compare', [])
+        await self.actions.discard_read()
+        self.recording.append(VOICE, 3)
+        self.recording.append(QUIET, 4)
+        self.recording.turn_revision += 1
+        def prepare():
+            self.actions.prepare_read(http, finalize, 'Compare all three', [])
+        await self.recording.settle_correction(stable=.05, on_pause=prepare)
+        self.assertTrue(self.actions.restarted_read)
+        finalize.assert_awaited_once_with((VOICE + QUIET) * 2)
+        await self.actions.discard_read(reset=True)
+
+    async def test_dropped_correction_cannot_reach_dispatch(self):
+        self.heard()
+        self.recording.append_caption('Remind me to call')
+        self.recording.append_caption(' tomorrow, actually cancel it')
+        partial = AsyncMock(return_value='Remind me to call tomorrow.')
+        with patch.object(self.trial, 'navigation_turn') as route:
+            await self.actions.handle(self.device, partial, caption=self.recording.caption)
+        self.assertEqual(partial.await_count, 2)
+        route.assert_not_called()
+        self.device.send_json.assert_not_awaited()
+        self.assertTrue(self.recording.missing_words('actually cancel it'))
+        self.recording.reset()
+        self.assertFalse(self.recording.caption)
+
+    async def test_retry_recovers_full_spoken_correction(self):
+        self.heard()
+        text = 'When is sunrise in Paris? No, use Nice.'
+        self.recording.append_caption(text)
+        finalize = AsyncMock(side_effect=['When is sunrise in Paris?', text])
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}') as full:
+            await self.actions.handle(self.device, finalize)
+        self.assertIn(text, full.await_args.args[2])
+        self.assertEqual(finalize.await_count, 2)
+
+    async def test_restart_bounded_and_drained_on_mute(self):
+        self.heard()
+        async def wait(pcm):
+            await asyncio.Future()
+        self.actions.prepare_read(None, wait, 'One', [])
+        for index in (3, 5):
+            self.recording.append(VOICE, index)
+            self.recording.append(QUIET, index+1)
+            self.recording.turn_revision += 1
+            self.actions.prepare_read(None, wait, str(index), [])
+        workers = [*self.actions.retired_reads, *self.actions.prepared[2:]]
+        self.assertEqual(len(workers), 4)
+        await self.actions.discard_read(reset=True)
+        self.assertTrue(all(t.cancelled() for t in workers))
+
     async def test_continuation_invalidates_early_audio(self):
         self.heard()
         http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))

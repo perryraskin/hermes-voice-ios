@@ -8,7 +8,9 @@ import sqlite3
 import time
 from array import array
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Optional
 
 from aiohttp import ClientError, ClientConnectionError, ClientResponseError, ClientTimeout
 
@@ -33,6 +35,15 @@ def caption_key(text):
     return re.sub(r'[.,?!;:—]+(?=\s|$)', '', ' '.join(text.split())).casefold()
 
 
+@dataclass
+class ReadSnapshot:
+    audio_revision: int
+    caption_revision: int
+    initial_words: str
+    prior: list
+    predicted_words: Optional[str] = None
+
+
 class Recording:
     """One continuous 24 kHz mono turn. Never trim speech to fit the buffer."""
     def __init__(self):
@@ -44,6 +55,7 @@ class Recording:
     def reset(self):
         self.turn_revision += 1
         self.pcm = bytearray()
+        self.caption = ''
         self.quiet = 0
         self.quiet_turn = None
         self.pause_caption = asyncio.Event()
@@ -51,6 +63,19 @@ class Recording:
         self.invalid = False
         self.failure = None
         self.revision += 1
+
+    def append_caption(self, delta):
+        # Keep the same boundary as the audio, including across long pauses.
+        if self.caption or any(c.isalnum() for c in delta):
+            self.caption = (self.caption + delta)[-12000:]
+
+    def missing_words(self, text):
+        # A recognizer sometimes drops an entire clause after a mid-turn pause.
+        # Do not silently execute the remaining fragment.
+        spoken = re.findall(r'\w+', self.caption.casefold())
+        heard = re.findall(r'\w+', text.casefold())
+        return (0 < len(heard) < len(spoken)
+                and (spoken[:len(heard)] == heard or spoken[-len(heard):] == heard))
 
     def append(self, pcm, sequence):
         if type(sequence) is not int or sequence != self.sequence + 1:
@@ -78,13 +103,15 @@ class Recording:
             self.failure = 'too_long'
             self.revision += 1
 
-    async def settle_correction(self, *, stable=.35, timeout=2.0):
-        """Wait for the rest of a caption burst before spending another transcription."""
+    async def settle_correction(self, *, stable=.35, timeout=2.0, on_pause=None):
+        """Allow read preparation during a pause, but wait for stable words before routing."""
         start = last_change = time.monotonic()
         observed = self.turn_revision
         while not self.invalid and time.monotonic() - start < timeout:
             if self.turn_revision != observed:
                 observed, last_change = self.turn_revision, time.monotonic()
+            if on_pause and self.quiet >= 19200:
+                on_pause()
             if self.quiet >= 26400 and time.monotonic() - last_change >= stable:
                 return
             await asyncio.sleep(.025)
@@ -143,7 +170,9 @@ class LiveActions:
         self.weather_place = None
         self.recording = Recording()
         self.prepared = None
-        self.prepared_once = False
+        self.first_read = None
+        self.restarted_read = False
+        self.retired_reads = []
         self.history = deque(maxlen=6)
         self.number = 0
         self.active = None
@@ -290,19 +319,45 @@ class LiveActions:
                 raise
             return {}
 
+    @property
+    def prepared_once(self):
+        return self.first_read is not None
+
+    def can_prepare_read(self):
+        if not self.prepared_once:
+            return True
+        if self.restarted_read:
+            return False
+        key = self.first_read
+        return (self.recording.revision != key.audio_revision
+                and self.recording.turn_revision != key.caption_revision
+                and self.trial.config.get('LIVE_RESTART_READ', True) is True)
+
     def prepare_read(self, http, finalize, caption, reference, *, latest_caption=None):
         """Predict from captions in parallel with independent audio verification."""
         r = self.recording
-        if (self.prepared_once or not caption or r.invalid or r.voiced < 4800 or r.quiet < 19200
+        if (not self.can_prepare_read() or not caption or r.invalid or r.voiced < 4800 or r.quiet < 19200
                 or any(self.trial.config.get(k, True) is not True for k in
                        ('LIVE_EARLY_READ', 'LIVE_PARALLEL_LOOKUP', 'LIVE_COMPACT_LOOKUP'))):
             return
-        self.prepared_once = True
+        if self.first_read:
+            if caption_key(caption) == self.first_read.initial_words:
+                return
+            # Retire the old workers without blocking microphone delivery.
+            # Neither the old audio nor its arguments can enter the new turn.
+            if self.prepared:
+                for task in self.prepared[2:]:
+                    task.cancel()
+                    self.retired_reads.append(task)
+            self.restarted_read = True
+            LOG.info('live restarting early read after continuation')
         prior = list(reference or self.history)
         transcript = asyncio.create_task(finalize(bytes(r.pcm)))
         revision = r.revision
 
-        predicted_words = []
+        snapshot = ReadSnapshot(revision, r.turn_revision, caption_key(caption), prior)
+        if self.first_read is None:
+            self.first_read = snapshot
 
         async def classify():
             # An early caption often covers only the start of a sentence.
@@ -330,20 +385,24 @@ class LiveActions:
                 text = latest_caption() if latest_caption else caption
             if not text:
                 return {}
-            predicted_words.append(caption_key(text))
+            snapshot.predicted_words = caption_key(text)
             return await self.predict_lookup(http, [*prior, {'role': 'user', 'content': text}])
 
-        self.prepared = ((revision, prior, predicted_words), time.monotonic(), transcript,
+        self.prepared = (snapshot, time.monotonic(), transcript,
                          asyncio.create_task(classify()))
 
     async def discard_read(self, *, reset=False):
         prepared, self.prepared = self.prepared, None
         if reset:
-            self.prepared_once = False
+            self.first_read = None
+            self.restarted_read = False
+        workers, self.retired_reads = self.retired_reads, []
         if prepared:
             for task in prepared[2:]:
                 task.cancel()
-            await asyncio.gather(*prepared[2:], return_exceptions=True)
+            workers.extend(prepared[2:])
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
 
     async def handle(self, device, finalize, *, delegated=False, caption='', http=None, latest_caption=None, reference=None):
         started = time.monotonic()
@@ -368,17 +427,17 @@ class LiveActions:
         early = None
         if self.prepared:
             key, when, transcript, lookup = self.prepared
-            if compact and caption and revision is not None and key[:2] == (revision, prior):
+            if compact and caption and revision is not None and (key.audio_revision, key.prior) == (revision, prior):
                 self.prepared = None
                 early = (transcript, when, lookup)
-                if key[2] == [caption_key(caption)]:
+                if key.predicted_words == caption_key(caption):
                     prediction = lookup
                 else:
                     # The recording may still match even if captions arrived late.
                     # Reclassify the sealed caption once and keep the audio task.
                     lookup.cancel()
             else:
-                LOG.info("live early read invalidated audio=%s", key[0] != revision)
+                LOG.info("live early read invalidated audio=%s", key.audio_revision != revision)
                 observed = self.recording.turn_revision
                 await self.discard_read()
                 if observed != self.recording.turn_revision or self.recording.invalid:
@@ -458,6 +517,15 @@ class LiveActions:
                         lookup_delay = time.monotonic() - captured - audio_wait
                 else:
                     text = await asyncio.wait_for(finalize(pcm), remaining)
+                if recording.missing_words(text):
+                    if recording.invalid or turn_revision != recording.turn_revision:
+                        self.superseded = True
+                        return ''
+                    if attempt == 0 and time.monotonic() - captured < 4:
+                        LOG.info('live incomplete transcript retry')
+                        continue
+                    LOG.info('live incomplete transcript withheld')
+                    return "I heard only part of that. Could you repeat the request?"
                 break
             except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError, OSError) as error:
                 status = error.status if isinstance(error, ClientResponseError) else None
@@ -556,6 +624,7 @@ class LiveActions:
         self.trial.report(self.sid, digest, {
             'pipeline': self.pipeline, 'path': self.live_tool or kind, 'lookup_reuse': reuse,
             'compact_lookup': compact and prediction is not None, 'early_read_ms': lead_ms,
+            'early_restarted': self.restarted_read,
             'early_audio_wait_ms': round(audio_wait*1000),
             'early_lookup_wait_ms': round(lookup_delay*1000),
             'capture_ms': round((captured-started)*1000),

@@ -570,18 +570,17 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 and not recording.invalid and recording.voiced
                 and recording.quiet >= PCM_BYTES_PER_SECOND * .25):
             reply_check.prepare(recording.turn_revision)
-            if recording.quiet >= PCM_BYTES_PER_SECOND * .4 and not actions.prepared_once:
+            if recording.quiet >= PCM_BYTES_PER_SECOND * .4 and actions.can_prepare_read():
                 check = reply_check.pending
                 if check and check.done() and not check.cancelled() and not check.exception() and not check.result():
                     return
                 recent = list(context_history)
                 while recent and recent[-1][0] == 'user':
                     recent.pop()
-                caption = latest_utterance(history, after=last_delegated, cutoff=float('inf'))[1]
-                actions.prepare_read(http, lambda pcm: transcribe(http, config, pcm),
+                caption = recording.caption.strip()
+                actions.prepare_read(http, lambda pcm: transcribe(http, config, pcm, verbatim=True),
                                      caption, reference_turns(recent),
-                                     latest_caption=lambda: latest_utterance(
-                                         history, after=last_delegated, cutoff=float('inf'))[1])
+                                     latest_caption=lambda: recording.caption.strip())
 
     async def receive_audio():
         silent_bytes = 0
@@ -765,6 +764,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 history.append((role, start, end, delta if role == 'user' else ''))
                 if capture is None and preview is None:
                     if role == 'user':
+                        if actions:
+                            actions.recording.append_caption(delta)
                         # A delayed space or punctuation mark must not interrupt playback,
                         # split the displayed reply, or invalidate a pending phone action.
                         if not any(c.isalnum() for c in delta):
@@ -967,13 +968,21 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 counters['verified_routes'] += 1
                 # Only an unsealed recording can be superseded. A delayed stream of
                 # words belongs to this same microphone turn until a verdict is accepted.
+                def current_caption():
+                    return actions.recording.caption.strip()
+
+                def prepare_correction():
+                    if (checking_enabled and not muted and version == capture_version
+                            and actions.can_prepare_read()):
+                        actions.prepare_read(http, lambda pcm: transcribe(http, config, pcm, verbatim=True),
+                                             current_caption(), reference, latest_caption=current_caption)
+
                 retry_until = time.monotonic() + 6
                 for attempt in range(3):
                     before = actions.recording.turn_revision
-                    answer = await actions.handle(device, lambda pcm: transcribe(http, config, pcm),
+                    answer = await actions.handle(device, lambda pcm: transcribe(http, config, pcm, verbatim=True),
                                                   delegated=identifier is not None and attempt == 0,
-                                                  latest_caption=lambda: latest_utterance(
-                                                      history, after=previous, cutoff=float('inf'))[1],
+                                                  latest_caption=current_caption,
                                                   http=http, reference=reference)
                     if not actions.superseded or muted or version != capture_version:
                         break
@@ -982,7 +991,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     if (actions.recording.invalid or attempt == 2 or time.monotonic() >= retry_until
                             or (attempt and not words)):
                         break
-                    await actions.recording.settle_correction()
+                    await actions.recording.settle_correction(on_pause=prepare_correction if words else None)
                     if muted or version != capture_version or actions.recording.invalid:
                         return
                 if actions.superseded:

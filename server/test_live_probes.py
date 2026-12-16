@@ -29,11 +29,12 @@ class ProbeTests(TestCase):
                                        '--timeout', '1', '--player', sys.executable, '--max-ms', '500',
                                        '--report', str(output), str(clip)], text=True, capture_output=True)
             result = run('live reply check reused=False wait_ms=123 verify=True\n'
+                         'live restarting early read after continuation\n'
                          'live early read lead_ms=500 audio_wait_ms=10 lookup_wait_ms=30 caption_reused=True\n'
                          'live suppressed speech drain_ms=100\nlive result injection timeout\n'
                          'private last_caption_to_first_pcm_ms=501', report)
             self.assertEqual(json.loads(report.read_text())['stages'], [
-                dict(lead_ms=500, audio_wait_ms=10, lookup_wait_ms=30, caption_reused=True,
+                dict(restarted=True, lead_ms=500, audio_wait_ms=10, lookup_wait_ms=30, caption_reused=True,
                      drain_ms=100, ack_timeout=True, reply_check_reused=False, reply_check_wait_ms=123)])
             self.assertIn('exceeded budget', result.stderr)
             self.assertEqual(json.loads(report.read_text())['max_ms'], 501)

@@ -26,6 +26,8 @@ def wait_for_audio(log, timeout):
         if check:
             stages['reply_check_reused'] = check.group(1) == 'True'
             stages['reply_check_wait_ms'] = int(check.group(2))
+        if 'live restarting early read after continuation' in line:
+            stages['restarted'] = True
         if 'live early read lead_ms=' in line:
             for key, value in re.findall(r'\b(lead_ms|audio_wait_ms|lookup_wait_ms)=(\d+)', line):
                 stages[key] = int(value)
