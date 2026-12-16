@@ -46,6 +46,38 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.actions.live_tool, 'memory')
         model.assert_awaited_once()
 
+    async def test_slow_matching_read_uses_final_words_and_spoken_context(self):
+        self.heard()
+        prior = [{'role': 'user', 'content': 'Pick a city in Japan.'},
+                 {'role': 'assistant', 'content': 'Osaka.'}]
+        async def predict(http, config, prompt, timeout):
+            self.assertIn('Osaka.', prompt)
+            await asyncio.sleep(.32)
+            return '{"intent":"weather","places":["Osaka"],"question":"Rain tomorrow?"}'
+        text = 'Will it rain there tomorrow?'
+        with patch('fish_trial.ask_model', side_effect=predict) as model, \
+             patch.object(self.trial, 'navigation_delivery', return_value='received'):
+            await self.actions.handle(self.device, AsyncMock(return_value=text),
+                                      caption='will it rain there tomorrow', reference=prior)
+        model.assert_awaited_once()
+        self.device.send_json.assert_awaited_once()
+        self.assertEqual(self.device.send_json.await_args.args[0]['text'], text)
+        fields = json.loads(self.trial.db.execute("SELECT fields FROM fish_timing").fetchone()[0])
+        self.assertEqual(fields['lookup_reuse'], 'hit')
+
+    async def test_new_speech_during_prediction_blocks_phone_lookup(self):
+        self.heard()
+        async def predict(*args):
+            await asyncio.sleep(.01)
+            self.recording.turn_revision += 1
+            return '{"intent":"weather","places":["Osaka"],"question":"Rain?"}'
+        with patch('fish_trial.ask_model', side_effect=predict):
+            await self.actions.handle(self.device, AsyncMock(return_value='Rain in Osaka?'),
+                                      caption='Rain in Osaka')
+        self.assertTrue(self.actions.superseded)
+        self.device.send_json.assert_not_awaited()
+        self.assertFalse(self.trial.db.execute('SELECT 1 FROM fish_navigation').fetchone())
+
     async def test_late_correction_discards_prediction(self):
         self.heard()
         async def finalize(pcm):

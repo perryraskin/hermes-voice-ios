@@ -11,7 +11,7 @@ from collections import deque
 from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
 from live_context import host_capabilities
-from voice_capabilities import Catalog, Handler
+from voice_capabilities import Catalog
 from voice_actions import phone_capabilities
 from voice_actions import timezone
 
@@ -166,7 +166,7 @@ class LiveActions:
         with self.trial.db:
             self.trial.db.execute('UPDATE fish_sessions SET ended=1 WHERE id=?', (self.sid,))
 
-    async def handle(self, device, finalize, *, delegated=False, caption='', http=None, latest_caption=None):
+    async def handle(self, device, finalize, *, delegated=False, caption='', http=None, latest_caption=None, reference=None):
         started = time.monotonic()
         self.sealed_revision = None
         try:
@@ -182,19 +182,22 @@ class LiveActions:
         if latest_caption is not None:
             caption = latest_caption()
         prediction = None
-        if delegated and caption and self.trial.config.get('LIVE_PARALLEL_LOOKUP', True) is True:
-            history = [*self.history, {'role': 'user', 'content': caption}]
+        # Include ordinary conversation and spoken results in both routing passes.
+        # These are references only. The latest owner turn is supplied separately.
+        prior = list(reference if reference else self.history)
+        if caption and self.trial.config.get('LIVE_PARALLEL_LOOKUP', True) is True:
+            history = [*prior, {'role': 'user', 'content': caption}]
             prediction = asyncio.create_task(self.trial.classify_navigation(
                 self.sid, None, history, time.time(), weather_enabled=True, reminder_enabled=True,
                 lights_enabled=self.lights, contextual=True, live_catalog=self.catalog, shared_http=http))
         try:
-            return await self._handle(device, finalize, pcm, revision, caption, prediction, http, started)
+            return await self._handle(device, finalize, pcm, revision, caption, prediction, http, started, prior)
         finally:
             if prediction is not None:
                 prediction.cancel()
                 await asyncio.gather(prediction, return_exceptions=True)
 
-    async def _handle(self, device, finalize, pcm, revision, caption, prediction, http, started):
+    async def _handle(self, device, finalize, pcm, revision, caption, prediction, http, started, prior):
         """None means a conversational turn. Empty means the phone owns the response."""
         self.superseded = False
         recording = self.recording
@@ -218,22 +221,23 @@ class LiveActions:
             return ''
         transcribed = time.monotonic()
         candidate = None
+        reuse = 'disabled' if caption else 'no_caption'
         if prediction is not None:
-            # Preserve internal punctuation, numbers, corrections and negations.
-            # Even a match is usable only for a validated host lookup.
+            reuse = 'different_words'
             if caption_key(caption) == caption_key(text):
-                # Bound the added wait on a miss. A slow prediction must
-                # never consume the whole normal routing deadline.
-                done, _ = await asyncio.wait({prediction}, timeout=.25)
-                result = prediction.result() if done else {}
-                if not done:
-                    prediction.cancel()
-                op = self.catalog.resolve(result)
-                if op and op.handler is Handler.SEARCH and op.read_only:
-                    candidate = result
-            else:
+                # Let a matching in-flight lookup finish within its existing
+                # deadline. Bound extra delay for non-reusable operations.
+                done, _ = await asyncio.wait({prediction}, timeout=1.5)
+                reuse = 'timeout'
+                if done:
+                    result = prediction.result()
+                    reuse = 'requires_final'
+                    if self.catalog.reusable_lookup(result):
+                        candidate = result
+                        reuse = 'hit'
+            if candidate is None:
                 prediction.cancel()
-            LOG.info('live parallel lookup reused=%s', candidate is not None)
+            LOG.info('live parallel lookup reused=%s reason=%s', candidate is not None, reuse)
             if recording.invalid or turn_revision != recording.turn_revision:
                 self.superseded = True
                 return ''
@@ -243,7 +247,7 @@ class LiveActions:
             return ''
         self.active = digest
         turn = {'role': 'user', 'content': text}
-        verdict = await self.trial.navigation_turn(self.sid, digest, [*self.history, turn],
+        verdict = await self.trial.navigation_turn(self.sid, digest, [*prior, turn],
                                                    weather_enabled=True, reminder_enabled=True,
                                                    lights_enabled=self.lights, contextual=True, live_catalog=self.catalog,
                                                    shared_http=http, prediction=candidate)
@@ -275,7 +279,7 @@ class LiveActions:
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})
         self.trial.report(self.sid, digest, {
-            'pipeline': self.pipeline, 'path': self.live_tool or kind,
+            'pipeline': self.pipeline, 'path': self.live_tool or kind, 'lookup_reuse': reuse,
             'capture_ms': round((captured-started)*1000),
             'transcribe_ms': round((transcribed-captured)*1000),
             'final_ms': round((transcribed-started)*1000),

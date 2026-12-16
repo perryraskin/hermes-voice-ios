@@ -58,6 +58,10 @@ class Catalog:
         op = self.get(kind)
         return op if op and op.handler in (Handler.PHONE, Handler.REPLY) else None
 
+    def reusable_lookup(self, verdict):
+        op = self.resolve(verdict)
+        return bool(op and op.effect is Effect.READ and op.handler in (Handler.SEARCH, Handler.PHONE))
+
     def descriptions(self):
         return ', '.join(op.description for op in self._operations.values() if op.description)
 

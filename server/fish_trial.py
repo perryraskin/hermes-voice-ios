@@ -1042,8 +1042,10 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             self.db.execute("INSERT OR IGNORE INTO fish_navigation(session,digest,created,state) VALUES(?,?,?,'pending')",(sid,digest,arrived))
             self.db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=? AND state IN ('waiting','answered') AND rowid<(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?)",(sid,sid,digest));self.db.commit()
             if prediction is not None and live_catalog:
-                operation = live_catalog.resolve(prediction)
-                if operation and operation.handler is Handler.SEARCH and operation.read_only:
+                if live_catalog.reusable_lookup(prediction):
+                    # Phone receipt identity always uses the finalized words.
+                    if live_catalog.resolve(prediction).handler is Handler.PHONE:
+                        prediction = dict(prediction, owner_turn=history[-1]['content'])
                     return self.save_navigation(sid, digest, prediction, arrived, lights_enabled, contextual)
             self.intents[key]=asyncio.create_task(self.classify_navigation(
                 sid,digest,history,arrived,weather_enabled,reminder_enabled,lights_enabled,

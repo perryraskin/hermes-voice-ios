@@ -829,7 +829,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                                                   delegated=identifier is not None and attempt == 0,
                                                   latest_caption=lambda: latest_utterance(
                                                       history, after=previous, cutoff=float('inf'))[1],
-                                                  http=http)
+                                                  http=http, reference=reference)
                     if not actions.superseded or muted or version != capture_version:
                         break
                     log.info('live recording superseded attempt=%d', attempt + 1)
