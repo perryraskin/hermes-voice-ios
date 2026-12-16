@@ -210,7 +210,10 @@ def reference_turns(history):
     return turns[-8:]
 
 
-async def compose_task(http, config, transcript, reference):
+IN_CHAT_ANALYSIS = object()
+
+
+async def compose_task(http, config, transcript, reference, *, live=False):
     instructions = (
         'Draft a self-contained task from the current finalized voice transcript. Use earlier '
         'conversation only to resolve references the speaker selected. Preserve the exact scope, '
@@ -227,6 +230,17 @@ async def compose_task(http, config, transcript, reference):
     if direct_t3:
         schema = {'type': 'object', 'properties': {key: {'type': ['string', 'null']} for key in voice_tasks.T3_FIELDS},
                   'required': list(voice_tasks.T3_FIELDS), 'additionalProperties': False}
+    if live:
+        instructions += (
+            ' First decide what the speaker wants delivered. If the only deliverable is an '
+            'answer in this conversation using reasoning alone, set delivery to conversation '
+            'and all task fields to null. This includes deferred reasoning. Timing or complexity '
+            'does not imply delegation. Use assignment for external work, research requiring '
+            'outside sources or a separate artifact. Use unclear for ambiguity.'
+        )
+        schema['properties'] = {'delivery': {'type': 'string',
+            'enum': ['conversation', 'assignment', 'unclear']}, **schema['properties']}
+        schema['required'].insert(0, 'delivery')
     # Drafting cannot access the Hermes session, memory, consultation or action tools.
     async with http.post(
         DRAFT_URL, timeout=ClientTimeout(total=25),
@@ -243,6 +257,12 @@ async def compose_task(http, config, transcript, reference):
     if choice['finish_reason'] != 'stop' or choice['message'].get('refusal'):
         return None
     body = json.loads(choice['message']['content'])
+    if live:
+        delivery = body.pop('delivery', None) if isinstance(body, dict) else None
+        if delivery == 'conversation':
+            return IN_CHAT_ANALYSIS
+        if delivery != 'assignment':
+            return None
     if direct_t3:
         return voice_tasks.t3_fields(body)
     task = body.get('task') if isinstance(body, dict) and set(body) == {'task'} else None
@@ -354,22 +374,24 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
     preview = None
     confirmation_proof = None
 
-    async def speak(delegation_id, content):
+    async def speak(delegation_id, content, event_id=None):
         await upstream.send_json({'type': 'session.commentary.append',
-                                  'event_id': str(uuid.uuid4()),
+                                  'event_id': event_id or str(uuid.uuid4()),
                                   'delegation_id': delegation_id, 'content': content})
 
-    async def send_update(delegation_id, content):
+    async def send_update(delegation_id, content, event_id=None):
         if not updates_enabled or upstream.closed:
             return
         try:
-            await speak(delegation_id, content)
+            await speak(delegation_id, content, event_id)
         except (ClientError, OSError, asyncio.TimeoutError):
             # Audio delivery cannot cancel an already authorized task.
             pass
 
     last_speech = 0.0
     suppressed_at = None
+    pending_ack = None
+    injected = asyncio.Event()
 
     async def deliver_analysis(identifier, result):
         # Avoid splicing a background answer into a follow-up or its reply.
@@ -666,6 +688,9 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             if event is None:
                 return
             kind = event['type']
+            if kind == 'session.commentary.appended' and pending_ack and event.get('client_event_id') == pending_ack:
+                injected.set()
+                continue
             if actions and not heard_user and kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
                 # Startup preference context is silent, never a request to speak.
                 continue
@@ -825,7 +850,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
 
     async def deliver_result(identifier, content):
         """Re-offer evidence once if native speech never starts. Never replay a tool."""
-        nonlocal recovery
+        nonlocal recovery, pending_ack, suppressed_at
         if recovery:
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
@@ -834,7 +859,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
         # Upstream can start speaking independently of the silent acknowledgement.
         # Keep the playback gate closed through the tail of that speech. Wait
         # before submitting the result, so its first syllable cannot be clipped.
-        if not speech and suppressed_at is not None:
+        overlap = not speech and suppressed_at is not None
+        if overlap:
             started = time.monotonic()
             version = capture_version
             revision = actions.recording.turn_revision
@@ -853,7 +879,24 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 log.info('live suppressed speech drain_ms=%d', waited)
         sent = counters['native_sent']
         actions.result_sent = time.monotonic()
-        await send_update(identifier, content)
+        if overlap:
+            # Ignore packets in flight before the server accepts our evidence.
+            # Acknowledgment says nothing about eventual audio delivery.
+            pending_ack = str(uuid.uuid4())
+            injected.clear()
+            try:
+                await send_update(identifier, content, pending_ack)
+                try:
+                    await asyncio.wait_for(injected.wait(), .8)
+                except asyncio.TimeoutError:
+                    log.info('live result injection timeout')
+                else:
+                    log.info('live result injection_ms=%d', round((time.monotonic()-actions.result_sent)*1000))
+            finally:
+                pending_ack = None
+                suppressed_at = None
+        else:
+            await send_update(identifier, content)
         if speech or not turn:
             return
 
@@ -878,7 +921,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
         await deliver_result(identifier, content)
 
     async def route(identifier, context, transcript, previous, cutoff):
-        nonlocal processing_action, owner_speaking
+        nonlocal processing_action, owner_speaking, suppressed_at
+        suppressed_at = None
         if actions:
             version = capture_version
             recent = list(context_history)
@@ -950,11 +994,18 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     text = actions.history[-1]['content']
                     revision = actions.recording.revision
                     try:
-                        task = await compose_task(http, config, text, reference)
+                        task = await compose_task(http, config, text, reference, live=True)
                     except (ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError,
                             IndexError, AttributeError, OSError):
                         task = None
                     if muted or version != capture_version or revision != actions.recording.revision:
+                        return
+                    if task is IN_CHAT_ANALYSIS:
+                        if speech:
+                            speech.switching = False
+                        log.info('live proposal reviewed as conversational analysis')
+                        await analysis.start(identifier, reference + [actions.history[-1]])
+                        await send_update(identifier, 'Briefly acknowledge the analysis in progress. Keep listening.')
                         return
                     await device.send_json({'type': 'task_capture.draft'})
                     await show_proposal(text, task, reference)

@@ -791,7 +791,9 @@ class GPTLiveTests(AioHTTPTestCase):
     async def test_t3_draft_shows_worker_goal_before_confirmation(self):
         spoken = 'Create a new T3 task titled Checkout Review to investigate X.'
         fields = {'goal': '  Investigate X.\n', 'title': 'Checkout Review', 'project_hint': None}
-        drafts = iter((fields, {**fields, 'goal': 'Checkout Review.'}))
+        drafts = iter((fields, {**fields, 'goal': 'Checkout Review.'},
+                       {**fields, 'delivery': 'assignment'}, {**fields, 'delivery': 'conversation'},
+                       {**fields, 'delivery': 'unclear'}, fields))
 
         async def draft(request):
             prompt = (await request.json())['messages'][0]['content']
@@ -805,6 +807,8 @@ class GPTLiveTests(AioHTTPTestCase):
                 config = {'OPENAI_API_KEY': 'fixture', 'VOICE_DIRECT_T3_ENABLED': True}
                 result = await gpt_live.compose_task(http, config, spoken, [])
                 self.assertIsNone(await gpt_live.compose_task(http, config, spoken, []))
+                for expected in [fields, gpt_live.IN_CHAT_ANALYSIS, None, None]:
+                    self.assertEqual(await gpt_live.compose_task(http, config, spoken, [], live=True), expected)
         self.assertEqual(result, fields)
 
     async def test_voice_draft_requests_verbatim_audio_without_priming_the_confirmation(self):

@@ -52,7 +52,7 @@ Route out-of-range weather requests to weather so it can explain coverage. Use c
 owner asks about local conditions during an outing. Ask if the requested place cannot be grounded."""
 
 LOOKUP_WEATHER = """Only for requests for real observations or forecasts, including detailed weather data and units, use
-{"intent":"weather","places":[null],"question":"full resolved question","direct":true,"units":null,"time_detail":null,"period":"now","metrics":["temperature"]}.
+{"intent":"weather","places":[null],"question":"full resolved question","metrics":["requested output"],"direct":boolean,"units":null,"time_detail":null,"period":"time scope"}.
 Use one or two entries in places, null for current location or a geocodable place string.
 Scientific explanations or general knowledge require intent none.
 Resolve location and time from context. Carry all requested details into the question.
@@ -61,7 +61,9 @@ Then classify the time scope as now, today, tonight, tomorrow, weekend or custom
 Use custom for a specific hour, part of a day other than tonight, multiple periods or any other scope.
 Identify the requested answer type before selecting metrics. For the onset, end or duration
 of precipitation use precipitation_timing and direct false. Probability cannot answer timing.
-List only requested metrics, not supporting factors. Use jacket alone for jacket advice.
+List only requested metrics, not supporting factors. If the decision is whether outerwear is
+needed, the requested output is advice: metrics ["jacket"], direct false. Temperature, rain
+and wind are inputs to that decision. Only list them if independently requested.
 For rain likelihood or a yes/no rain forecast, use rain_probability, never conditions. Use conditions for general forecast,
 temperature for actual temperature, high, low, and descriptive names for other metrics.
 Use sunrise, sunset, humidity, cloud_cover, wind_speed, visibility, uv_index, feels_like,

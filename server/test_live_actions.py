@@ -517,6 +517,12 @@ class LiveProtocolTests(AioHTTPTestCase):
             result.set_result(await socket.receive_json())
             if overlap:
                 self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.46)
+                await socket.send_json(dict(type='session.commentary.appended', client_event_id='unrelated'))
+                await asyncio.sleep(.03)
+                await socket.send_json(dict(type='session.output_audio.delta',
+                                            delta=base64.b64encode(VOICE).decode()))
+                await socket.send_json(dict(type='session.commentary.appended',
+                                            client_event_id=result.result()['event_id']))
             if interrupt:
                 await socket.send_json(interrupt)
                 packet = await socket.receive()

@@ -32,7 +32,8 @@ Include "terms" as a JSON array of distinctive single subject keywords for relev
 
 ANALYSIS = """
 For complex reasoning, planning or a multi-step comparison that needs no external tools use
-{"intent":"analysis"}. Never use this for external research or execution."""
+{"intent":"analysis"}. The requested outcome is an answer in this conversation,
+even if deferred. Timing does not imply assignment. Never use this for external research or execution."""
 DRAFT = """
 Only use {"intent":"draft"} to propose work for approval when the user requests external
 execution, a separate deliverable or an assignment. Asking Hermes to think or recommend
@@ -43,7 +44,9 @@ Use regular phone intents for supported phone actions. Ordinary conversation use
 def host_capabilities(*, activity, proposals):
     if activity:
         yield Capability('activity', Handler.SEARCH, Effect.READ, 'T3 project activity and status', ACTIVITY, compact_routing=ACTIVITY + """
-Required shape: {"intent":"activity","source":"coding_threads","evidence":"exact user excerpt","status":null,"project":null,"since":null,"through":null,"group_by":"count","limit":null}.
+Required fields include {"intent":"activity","source":"coding_threads","evidence":"exact user excerpt"} plus the five scope and output fields above.
+Choose exactly one output format. Lists use {"group_by":null,"limit":integer or null}.
+Totals use {"group_by":"count","limit":null}. A requested list length is not a total.
 For individual records set group_by null and fill limit when a list size is specified. Never combine a total with limit.
 Before picking activity, identify the subject of the latest request. It must be about coding threads.
 If so include "source":"coding_threads" and "evidence" quoting the shortest verbatim phrase
