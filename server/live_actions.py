@@ -198,6 +198,8 @@ class LiveActions:
         now = datetime.now(self.zone)
         prompt = (
             'Classify the intended operation and required data source before selecting a lookup. '
+            'Evaluate every requested outcome. If any outcome requires an external action, a '
+            'personal schedule or unavailable data, reject the entire input with intent none. '
             'Only select a source that can completely answer the request. Never approximate a '
             'different source with the closest available one. '
             'Resolve pronouns and omitted locations from the conversation, including assistant answers. '
@@ -228,6 +230,11 @@ class LiveActions:
                 return {}
             if not op or not op.lookup or not op.compact_routing:
                 raise ValueError('Not a supported lookup')
+            if op.handler is Handler.ANALYZE:
+                if (set(value) != {'intent', 'delivery', 'tools_required'}
+                        or value['delivery'] != 'conversation' or value['tools_required'] is not False):
+                    return {}
+                return dict(intent='none', live_tool=op.name)
             if op.handler is Handler.SEARCH:
                 if op.name == 'activity':
                     if not {'status', 'project', 'since', 'through', 'group_by'} <= value.keys():

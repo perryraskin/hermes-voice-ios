@@ -32,7 +32,7 @@ class Capability:
 
     @property
     def lookup(self):
-        return self.effect is Effect.READ and self.handler in (Handler.SEARCH, Handler.PHONE)
+        return self.effect is Effect.READ and self.handler in (Handler.SEARCH, Handler.PHONE, Handler.ANALYZE)
 
     @property
     def read_only(self):

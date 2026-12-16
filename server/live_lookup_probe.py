@@ -51,7 +51,13 @@ def cases(now):
         ('Boston', 'What is the UV index there right now?', 'now', 'uv_index'),
     ):
         yield 'Suggest a city.', city + '.', request, 'weather', (city, period, metric)
-    for text in ('Take me to the nearest gas station.', 'Tell me my favorite band.',
+    for text in ('Think through a road trip with several stops in the background. Compare two planning strategies on cost, rest and travel time.',
+                 'Weigh the tradeoffs of keeping a cache versus computing values on demand.',
+                 'Compare two approaches to studying a new language given limited time and no budget.'):
+        yield '', '', text, 'analysis', None
+    for text in ('Create a task to compare competing designs.', 'Compare prices online and email a report.',
+                 'Compare the weather in Portland and Boston and book the cheaper flight.',
+                 'Take me to the nearest gas station.', 'Tell me my favorite band.',
                  'Set a reminder to check the forecast.', 'Where did I park?',
                  'Do I have meetings today?', 'Who just emailed me?', 'Turn on the lamp.',
                  'How do clouds form?', 'What happened to my grocery order?',

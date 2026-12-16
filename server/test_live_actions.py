@@ -81,6 +81,21 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.device.send_json.assert_not_awaited()
         self.assertFalse(http.post.call_args.kwargs['json']['store'])
 
+    async def test_compact_analysis_requires_conversation_only(self):
+        request = dict(intent='analysis', delivery='conversation', tools_required=False)
+        for changes in [dict(delivery='assignment'), dict(tools_required=True),
+                        dict(tools_required=0), dict(task='do work')]:
+            self.assertEqual(await self.actions.predict_lookup(
+                self.lookup_http(request | changes), [dict(role='user', content='query')]), {})
+        self.heard()
+        text = 'Compare the two designs'
+        with patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, AsyncMock(return_value=text),
+                                      caption=text, http=self.lookup_http(request))
+        full.assert_not_called()
+        self.assertEqual(self.actions.live_tool, 'analysis')
+        self.device.send_json.assert_not_awaited()
+
     async def test_compact_never_dispatches_unapproved_operations(self):
         for result in (dict(intent='memory', terms=['anything']), dict(intent='directions', destination='A'),
                        dict(intent='weather', places=[]), dict(intent='activity', limit=-1),

@@ -54,7 +54,12 @@ that establishes the coding context. Use earlier evidence only for a genuine fol
 If no such phrase exists or a different source is needed, return intent none.""")
     yield Capability('memory', Handler.SEARCH, Effect.READ, 'saved personal information', MEMORY)
     yield Capability('analysis', Handler.ANALYZE, Effect.READ, 'complex reasoning, comparisons and planning',
-                     ANALYSIS)
+                     ANALYSIS, compact_routing="""
+For a complex comparison or plan answerable by reasoning alone in the conversation,
+return {"intent":"analysis","delivery":"conversation","tools_required":false}.
+This is only for multi-step reasoning. Exclude simple explanations, factual questions,
+lookups, personal information, routing to a destination, outside research, tasks and
+requests for a separate artifact. Return intent none if any external work is required.""")
     yield Capability('cancel_analysis', Handler.CANCEL, Effect.CHANGE, 'stopping background analysis',
                      'For an explicit request to stop the analysis use {"intent":"cancel_analysis"}.')
     if proposals:
