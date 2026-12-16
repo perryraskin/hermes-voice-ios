@@ -709,6 +709,46 @@ class LiveProtocolTests(AioHTTPTestCase):
                                FISH_VOICE_ID='jarvis', FISH_CALLBACK_KEY='callback',
                                ATTENTION_DB=':memory:', FISH_TRIAL_DB=':memory:', VOICE_DIRECT_T3_ENABLED=True))
 
+    async def test_live_chain_match_requires_current_unqualified_brand(self):
+        import time
+        trial = self.app['fish_trial']
+        trial.config['LIVE_COMPACT_LOOKUP'] = True
+        actions = LiveActions(trial, 'America/New_York')
+        self.addCleanup(actions.close)
+        path = '/v1/fish/sessions/' + actions.device_id + '/navigation/match'
+        query = 'nearest North Star'
+        digest = 'f' * 64
+        now = time.time()
+        db = trial.db
+        db.execute("INSERT INTO fish_navigation VALUES(?,?,?,?,?,?)",
+                   (actions.sid, digest, json.dumps(dict(intent='directions', destination=query)),
+                    now, 'delivered', now + 30))
+        db.commit()
+        body = dict(id=digest, query=query, candidates=[
+            dict(name=name, town='Hidden', miles=12) for name in
+            ('North Star', 'North Star', 'North Star Express')])
+        accepted = dict(brand='North Star', constraints=[], other=[])
+        with patch('live_context.compact_json', return_value=accepted) as fast, \
+             patch('fish_trial.ask_model', return_value='{"ask":[2]}') as full:
+            async def match():
+                return await self.client.post(path, headers=self.auth, json=body)
+            self.assertEqual(await (await match()).json(), {'matches': [1, 2, 3]})
+            self.assertEqual(fast.call_args.args[3], dict(request=query, names=['North Star', 'North Star Express']))
+            full.assert_not_awaited()
+            for bad in [dict(constraints=['town']), dict(other=['branch']), dict(brand='Starbucks'),
+                        dict(brand='North Star Express'), dict(brand=None), dict(extra=True)]:
+                fast.return_value = accepted | bad
+                self.assertEqual(await (await match()).json(), {'ask': [2]})
+            fast.side_effect = asyncio.TimeoutError()
+            self.assertEqual(await (await match()).json(), {'ask': [2]})
+
+            async def supersede(*args, **kwargs):
+                db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=?", (actions.sid,))
+                db.commit()
+                return accepted
+            fast.side_effect = supersede
+            self.assertEqual((await match()).status, 409)
+
     async def test_delegation_routes_final_audio_once_and_speaks_authorized_prompt(self):
         async def live(request):
             socket = web.WebSocketResponse()

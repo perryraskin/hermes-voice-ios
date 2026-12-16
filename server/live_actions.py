@@ -12,9 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
-from aiohttp import ClientError, ClientConnectionError, ClientResponseError, ClientTimeout
+from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
-from live_context import host_capabilities, query
+from live_context import compact_json, host_capabilities, query
 from voice_capabilities import Catalog, Handler
 from voice_weather import direct_fields
 from voice_actions import compact_weather, phone_capabilities, timezone, validate_action
@@ -234,20 +234,7 @@ class LiveActions:
             self.trial.db.execute('UPDATE fish_sessions SET ended=1 WHERE id=?', (self.sid,))
 
     async def classify_json(self, http, prompt, context, limit=180):
-        async with http.post(
-            'https://api.openai.com/v1/chat/completions',
-            headers={'Authorization': 'Bearer ' + self.trial.config['OPENAI_API_KEY']},
-            timeout=ClientTimeout(total=2.5),
-            json={'model': 'gpt-4.1-mini', 'store': False, 'temperature': 0, 'max_completion_tokens': limit,
-                  'response_format': {'type': 'json_object'},
-                  'messages': [{'role': 'system', 'content': prompt},
-                               {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}]},
-        ) as response:
-            response.raise_for_status()
-            choice = (await response.json())['choices'][0]
-        if choice['finish_reason'] != 'stop':
-            raise ValueError('Incomplete lookup prediction')
-        return json.loads(choice['message']['content'])
+        return await compact_json(http, self.trial.config, prompt, context, limit)
 
     async def predict_lookup(self, http, history, *, strict=False):
         """No inventory, tool credentials, execution, or persistent side effects."""

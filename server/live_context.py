@@ -10,8 +10,25 @@ import time
 import unicodedata
 
 import tiktoken
+from aiohttp import ClientTimeout
 
 from voice_capabilities import Capability, Effect, Handler
+
+async def compact_json(http, config, prompt, context, limit=180, *, model="gpt-4.1-mini"):
+    async with http.post(
+        'https://api.openai.com/v1/chat/completions',
+        headers={'Authorization': 'Bearer ' + config['OPENAI_API_KEY']},
+        timeout=ClientTimeout(total=2.5),
+        json={'model': model, 'store': False, 'temperature': 0, 'max_completion_tokens': limit,
+              'response_format': {'type': 'json_object'},
+              'messages': [{'role': 'system', 'content': prompt},
+                           {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}]},
+    ) as response:
+        response.raise_for_status()
+        choice = (await response.json())['choices'][0]
+    if choice['finish_reason'] != 'stop':
+        raise ValueError('Incomplete lookup prediction')
+    return json.loads(choice['message']['content'])
 
 class RecentWeather:
     """Single-use place hint for successive calls on one private voice profile."""
