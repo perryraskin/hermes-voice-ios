@@ -36,6 +36,8 @@ def main():
     parser.add_argument('--report', type=Path, help='Aggregate timings and clip indexes only')
     parser.add_argument('--max-ms', type=int, help='Fail after playback if any turn exceeds this budget')
     args = parser.parse_args()
+    if args.report and (args.report.exists() or args.report.is_symlink()):
+        parser.error('Choose a new report path.')
     timings = []
     if not all(p.is_file() for p in args.clips) or args.gap < 0 or args.timeout <= 0:
         parser.error('Provide readable clips and valid timing settings.')
@@ -57,9 +59,16 @@ def main():
             timings.append(elapsed)
             print(f'Clip {i} first host audio {elapsed} ms after last caption', flush=True)
             if args.report:
-                args.report.write_text(json.dumps(dict(expected=len(args.clips), completed=i,
+                if i == 1:
+                    output = args.report.open('x')
+                output.seek(0)
+                output.write(json.dumps(dict(expected=len(args.clips), completed=i,
                     last_caption_to_first_pcm_ms=timings, median_ms=statistics.median(timings),
                     max_ms=max(timings)), indent=2) + '\n')
+                output.truncate()
+                output.flush()
+                if i == len(args.clips):
+                    output.close()
             time.sleep(args.gap)
     if args.max_ms is not None and max(timings) > args.max_ms:
         raise SystemExit('Speech latency exceeded budget. Check the transcript.')

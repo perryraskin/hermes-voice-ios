@@ -102,6 +102,8 @@ async def main():
     parser.add_argument('--report', type=Path, help='Write aggregate JSON without transcripts')
     parser.add_argument('--max-p95-ms', type=int, help='Fail if p95 exceeds this budget')
     args = parser.parse_args()
+    if args.report and (args.report.exists() or args.report.is_symlink()):
+        parser.error('Choose a new report path.')
     config = json.loads((Path.home() / '.config/hermes-voice/service.json').read_text())
     trial = FishTrial(dict(OPENAI_API_KEY=config['OPENAI_API_KEY'], FISH_TRIAL_DB=':memory:',
                            VOICE_DIRECT_T3_ENABLED=True))
@@ -146,7 +148,8 @@ async def main():
             report = dict(summarize(results), seed=args.seed)
             print(json.dumps(report))
             if args.report:
-                args.report.write_text(json.dumps(report, indent=2) + '\n')
+                with args.report.open('x') as output:
+                    output.write(json.dumps(report, indent=2) + '\n')
             return int(report['passed'] != report['total'] or
                        (args.max_p95_ms is not None and report['p95_ms'] > args.max_p95_ms))
     finally:
