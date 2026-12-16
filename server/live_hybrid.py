@@ -91,13 +91,41 @@ class Events:
     def __init__(self):
         self.pending = asyncio.Queue(maxsize=512)
         self.replay = []
+        self.interrupt = asyncio.Event()
 
     async def read(self, upstream, decode):
         async for message in upstream:
             event = decode(message)
             if event:
                 await self.pending.put(event)
+                if self.new_input(event):
+                    self.interrupt.set()
         await self.pending.put(None)
+        self.interrupt.set()
+
+    @staticmethod
+    def new_input(event):
+        return event and (event['type'] == 'session.delegation.created' or
+                          (event['type'] == 'session.input_transcript.delta' and
+                           any(c.isalnum() for c in str(event.get('delta', '')))))
+
+    async def check_output(self, first, gate, revision):
+        """Let a real delegation or correction preempt an in-flight text check."""
+        self.interrupt.clear()
+        if self.defer_output(first):
+            return None
+        decision = asyncio.create_task(gate.decide(revision))
+        changed = asyncio.create_task(self.interrupt.wait())
+        try:
+            await asyncio.wait((decision, changed), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (decision, changed):
+                task.cancel()
+            await asyncio.gather(decision, changed, return_exceptions=True)
+        if self.defer_output(first) or self.interrupt.is_set():
+            LOG.info('live reply check preempted')
+            return None
+        return decision.result()
 
     async def next(self):
         if self.replay:
@@ -116,8 +144,7 @@ class Events:
             else:
                 priority.append(event)
         delegated = any(e and e['type'] == 'session.delegation.created' for e in priority)
-        changed = any(e and e['type'] == 'session.input_transcript.delta' and
-                      any(c.isalnum() for c in str(e.get('delta', ''))) for e in priority)
+        changed = any(self.new_input(e) for e in priority)
         if delegated or changed:
             self.replay = list(reversed(priority + ([] if delegated else output)))
             return True

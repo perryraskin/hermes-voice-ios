@@ -170,6 +170,34 @@ class GPTLiveTests(AioHTTPTestCase):
                         self.assertEqual(await ws.receive_json(timeout=2), {'type': 'pcm_audio', 'audio': pcm})
         self.assertEqual(len(spoken), 4)
 
+    async def test_provider_failure_requires_verification_but_invalidates_probe(self):
+        async def reject(request):
+            return web.json_response({'error': {'code': 'credit_balance_exhausted',
+                                                'message': 'sensitive detail'}}, status=429)
+        app = web.Application()
+        app.router.add_post('/route', reject)
+        async with TestServer(app) as server, ClientSession() as http:
+            with patch.object(gpt_live, 'DRAFT_URL', str(server.make_url('/route'))), \
+                 self.assertLogs('hermes.voice.requests') as logs:
+                self.assertTrue(await gpt_live.needs_verification(http, self.app['config'], []))
+                with self.assertRaisesRegex(gpt_live.RoutingUnavailable, '429 quota'):
+                    await gpt_live.needs_verification(http, self.app['config'], [], strict=True)
+            self.assertNotIn('sensitive detail', str(logs.output))
+
+    async def test_only_valid_general_decision_allows_direct_audio(self):
+        async def route(request):
+            return web.json_response({'choices': [{'finish_reason': 'stop',
+                'message': {'content': json.dumps(next(answers))}}]})
+        answers = iter([{'basis': 'general'}, {'basis': 'uncertain'}, {'basis': 'operation'},
+                        {'basis': 'evidence'}, {'basis': 'general', 'extra': True}, {}])
+        app = web.Application()
+        app.router.add_post('/route', route)
+        async with TestServer(app) as server, ClientSession() as http:
+            with patch.object(gpt_live, 'DRAFT_URL', str(server.make_url('/route'))):
+                decisions = [await gpt_live.needs_verification(http, self.app['config'], [])
+                             for _ in range(6)]
+                self.assertEqual(decisions, [False, True, True, True, True, True])
+
     async def test_upstream_start_failure_reaches_app(self):
         async def reject(request):
             ws = web.WebSocketResponse()

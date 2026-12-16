@@ -419,6 +419,56 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual((await socket.receive_json(timeout=2))['audio'], audio)
                     fish.assert_not_called()
 
+    async def test_new_delegation_while_waiting_for_receipt_uses_only_new_audio(self):
+        waiting = asyncio.Event()
+        received = asyncio.get_running_loop().create_future()
+        second = VOICE * 2
+
+        async def live(request):
+            socket = web.WebSocketResponse()
+            await socket.prepare(request)
+            await socket.receive_json()
+            await socket.send_json({'type': 'session.started'})
+            for index, words in enumerate(('Check the forecast.', 'Look up my notes.'), 1):
+                for _ in range(2):
+                    await socket.receive_json()
+                await socket.send_json({'type': 'session.input_transcript.delta',
+                                        'end_ms': index * 1000, 'delta': words})
+                await socket.send_json({'type': 'session.delegation.created', 'offset_ms': index * 1000,
+                                        'delegation': {'id': str(index), 'target': 'client'}})
+                ack = await socket.receive_json()
+                self.assertEqual(ack['type'], 'session.thinking.append')
+            received.set_result(await socket.receive_json())
+            await socket.receive()
+            return socket
+
+        async def wait_for_receipt(*args):
+            waiting.set()
+            await asyncio.Future()
+
+        mock = web.Application()
+        mock.router.add_get('/live', live)
+        async with TestServer(mock) as server:
+            with patch.object(gpt_live, 'LIVE_URL', str(server.make_url('/live'))), \
+                 patch.object(gpt_live, 'transcribe', side_effect=['Check the forecast.', 'Look up my notes.']) as stt, \
+                 patch.object(FishTrial, 'navigation_delivery', side_effect=wait_for_receipt) as delivery, \
+                 patch('fish_trial.ask_model', side_effect=['{"intent":"weather","places":["Boston"],"question":"Forecast?"}',
+                                                          '{"intent":"memory"}']), \
+                 patch('live_context.lookup', return_value={'title': 'Recovered notes'}):
+                self.client.server.app['config']['LIVE_PARALLEL_LOOKUP'] = False
+                path = '/v1/live/stream?actions=2&timezone=America/New_York'
+                async with self.client.ws_connect(path, headers=self.auth) as socket:
+                    await socket.receive_json()
+                    for i, data in enumerate((VOICE, QUIET, second, QUIET), 1):
+                        if i == 3:
+                            await asyncio.wait_for(waiting.wait(), 2)
+                        await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
+                    reply = await asyncio.wait_for(received, 2)
+                    self.assertEqual(reply['delegation_id'], '2')
+                    self.assertIn('Recovered notes', reply['content'])
+                    self.assertEqual(stt.await_args.args[2], second + QUIET)
+                    delivery.assert_awaited_once()
+
     async def test_native_reply_survives_continuous_mic_energy(self):
         # Voice activity on the mic is not a new transcript or authority to act.
         audio = base64.b64encode(VOICE).decode()

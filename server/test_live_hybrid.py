@@ -70,3 +70,56 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
             await worker.start('job', [])
             await worker.task
         self.assertIn('could not be completed', send.await_args.args[1])
+
+    async def test_delegation_preempts_blocked_classifier(self):
+        events = live_hybrid.Events()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        async def check():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        item = {'type': 'session.delegation.created'}
+        async def packets():
+            await started.wait()
+            yield {'type': 'session.output_audio.delta'}
+            yield item
+        reader = asyncio.create_task(events.read(packets(), lambda event: event))
+        result = await asyncio.wait_for(events.check_output(
+            {'type': 'session.output_transcript.delta'}, live_hybrid.ReplyCheck(check), 1), 1)
+        await reader
+        self.assertIsNone(result)
+        self.assertTrue(cancelled.is_set())
+        self.assertIs(await events.next(), item)
+        self.assertIsNone(await events.next())
+
+    async def test_correction_during_check_precedes_buffered_audio(self):
+        events = live_hybrid.Events()
+        audio = {'type': 'session.output_audio.delta'}
+        correction = {'type': 'session.input_transcript.delta', 'delta': ' actually'}
+        started = asyncio.Event()
+        async def check():
+            started.set()
+            await asyncio.Future()
+        async def packets():
+            await started.wait()
+            yield correction
+            await asyncio.Future()
+        reader = asyncio.create_task(events.read(packets(), lambda event: event))
+        try:
+            decision = await asyncio.wait_for(events.check_output(
+                audio, live_hybrid.ReplyCheck(check), 2), 1)
+            self.assertIsNone(decision)
+            self.assertIs(await events.next(), correction)
+            self.assertIs(await events.next(), audio)
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    async def test_punctuation_does_not_cancel_check(self):
+        events = live_hybrid.Events()
+        self.assertFalse(events.new_input({'type': 'session.input_transcript.delta', 'delta': '!'}))
+        check = live_hybrid.ReplyCheck(AsyncMock(return_value=False))
+        self.assertFalse(await events.check_output({'type': 'session.output_audio.delta'}, check, 3))
