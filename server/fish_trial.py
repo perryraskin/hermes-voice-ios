@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from aiohttp import web,ClientError,ClientSession,ClientTimeout
 from voice_lights import HomeLights, LIGHTS_INTENT_PROMPT, LIGHTS_UNDELIVERED, LIGHTS_UNCERTAIN, validate_plan
 from voice_reminders import REMINDER_INTENT_PROMPT, REMINDER_KINDS, REMINDER_UNDELIVERED, parse_reminder
-from voice_weather import WEATHER_INTENT_PROMPT, WEATHER_UNDELIVERED, parse_weather_intent
+from voice_weather import direct_reading, WEATHER_INTENT_PROMPT, WEATHER_UNDELIVERED, parse_weather_intent
 
 # Display names and accents for the voices highlighted in the picker.
 FEATURED_VOICES = {
@@ -772,6 +772,9 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if stored:
             return stored[0]
         request = json.loads(row[0])
+        direct = direct_reading(request, readings)
+        if direct:
+            return direct
         question = {key:request[key] for key in ('question', 'owner_turn', 'context') if key in request}
         prompt = voice_actions.WEATHER_ANSWER_PROMPT + '\n' + json.dumps(question, ensure_ascii=False) + '\n' + encoded
         try:

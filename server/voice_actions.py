@@ -52,17 +52,22 @@ Route out-of-range weather requests to weather so it can explain coverage. Use c
 owner asks about local conditions during an outing. Ask if the requested place cannot be grounded."""
 
 LOOKUP_WEATHER = """Only for requests for real observations or forecasts, including detailed weather data and units, use
-{"intent":"weather","places":[null],"question":"full resolved question","units":null,"time_detail":null,"period":"now","metrics":["conditions"]}.
+{"intent":"weather","places":[null],"question":"full resolved question","direct":true,"units":null,"time_detail":null,"period":"now","metrics":["temperature"]}.
 Use one or two entries in places, null for current location or a geocodable place string.
 Scientific explanations or general knowledge require intent none.
 Resolve location and time from context. Carry all requested details into the question.
 Set time_detail to null for whole supported periods including tonight. Extract narrower times into time_detail.
 Then classify the time scope as now, today, tonight, tomorrow, weekend or custom.
 Use custom for a specific hour, part of a day other than tonight, multiple periods or any other scope.
-List every requested metric. Use conditions for general forecast, temperature for actual temperature,
-high, low, rain_probability for likelihood of rain, jacket for jacket advice. Use descriptive metric
-names for all other data such as precipitation_timing, wind_chill, humidity, feels_like, wind_speed.
-Extract requested units in units, otherwise null. Never drop details."""
+Identify the requested answer type before selecting metrics. For the onset, end or duration
+of precipitation use precipitation_timing and direct false. Probability cannot answer timing.
+List only requested metrics, not supporting factors. Use jacket alone for jacket advice.
+For rain likelihood or a yes/no rain forecast, use rain_probability, never conditions. Use conditions for general forecast,
+temperature for actual temperature, high, low, and descriptive names for other metrics.
+Use sunrise, sunset, humidity, cloud_cover, wind_speed, visibility, uv_index, feels_like,
+dew_point for those measurements. Set direct true for observations, event times and forecasts including rain likelihood.
+Use false for comparisons, advice, thresholds, durations, calculations or analysis.
+Only set units for explicitly spoken unit preferences. Never infer units. Never drop details."""
 
 
 def compact_weather(value):
@@ -82,7 +87,7 @@ def compact_weather(value):
             or not isinstance(period, str) or period not in forecast):
         return request
     outputs = {'forecast': forecast[period], 'jacket': {'jacket'}}
-    if period != 'now':
+    if period != 'now' and value.get('direct') is True:
         outputs['rain'] = {'rain_probability'}
     for question, available in outputs.items():
         if set(metrics) <= available:

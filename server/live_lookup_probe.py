@@ -21,7 +21,7 @@ def cases(now):
     yield '', '', 'Break down my coding sessions by project.', 'activity', {'group_by': 'project'}
     yield '', '', 'Show the last three T3 threads.', 'activity', {'limit': 3}
     yield 'Capital of Austria?', 'Vienna.', 'Will it rain there tonight?', 'weather', ('Vienna', 'tonight', 'rain')
-    yield 'Pick a city in Japan.', 'Osaka.', 'How windy is it there?', 'weather', ('Osaka', None, None)
+    yield 'Pick a city in Japan.', 'Osaka.', 'How windy is it there?', 'weather', ('Osaka', 'now', 'wind_speed')
     for city, request, period, metric in (
         ('Denver', 'Could I get away without a jacket there tonight?', 'tonight', 'jacket'),
         ('Lisbon', 'What are the highs and lows there tomorrow?', 'tomorrow', 'forecast'),
@@ -30,16 +30,25 @@ def cases(now):
         ('Dublin', 'What time will the rain start there tonight?', None, None),
         ('Tokyo', 'What is the temperature in Celsius there?', None, None),
         ('Madison', 'Will it rain there tomorrow at noon?', None, None),
-        ('Lima', 'When is sunset there today?', None, None),
+        ('Lima', 'When is sunset there today?', 'today', 'sunset'),
         ('Berlin', 'How humid will it be there this weekend?', None, None),
         ('Montreal', 'What is the wind chill and temperature there?', None, None),
+    ):
+        yield 'Suggest a city.', city + '.', request, 'weather', (city, period, metric)
+    for city, request, period, metric in (
+        ('Reykjavik', 'When does the sun rise there tomorrow?', 'tomorrow', 'sunrise'),
+        ('Sacramento', 'When does the sun set there today?', 'today', 'sunset'),
+        ('Miami', 'What is the relative humidity there right now?', 'now', 'humidity'),
+        ('Boston', 'What is the UV index there right now?', 'now', 'uv_index'),
     ):
         yield 'Suggest a city.', city + '.', request, 'weather', (city, period, metric)
     for text in ('Take me to the nearest gas station.', 'Tell me my favorite band.',
                  'Set a reminder to check the forecast.', 'Where did I park?',
                  'Do I have meetings today?', 'Who just emailed me?', 'Turn on the lamp.',
                  'How do clouds form?', 'What happened to my grocery order?',
-                 'Get the weather and send it to someone.', 'Cancel the current route.'):
+                 'Get the weather and send it to someone.', 'Cancel the current route.',
+                 'What is next on my schedule?', 'Any calls this afternoon?', 'How many appointments today?',
+                 'When is my next meeting with the software team?'):
         yield '', '', text, 'none', None
 
 
@@ -70,10 +79,15 @@ async def main():
                     places = result.get('places') or [result.get('place')]
                     city, period, metric = args
                     passed &= len(places) == 1 and city.casefold() in str(places[0]).casefold()
-                    expected_summary = dict(period=period, question=metric) if metric else None
-                    passed &= result.get('summary') == expected_summary
+                    if metric in ('sunrise', 'sunset', 'humidity', 'uv_index', 'wind_speed'):
+                        passed &= result.get('direct_fields') == dict(period=period, metrics=[metric])
+                    else:
+                        expected_summary = dict(period=period, question=metric) if metric else None
+                        passed &= result.get('summary') == expected_summary
+                        if not metric:
+                            passed &= 'direct_fields' not in result
                 if not passed:
-                    print('Mismatch', index, text, expected, args, actual, result.get('search'), result.get('summary'), result.get('places'))
+                    print('Mismatch', index, text, expected, args, actual, result.get('search'), result.get('summary'), result.get('places'), result.get('direct_fields'))
                 return passed, elapsed
 
             results = await asyncio.gather(*(evaluate(i, *row) for i, row in

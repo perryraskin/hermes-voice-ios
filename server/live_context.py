@@ -45,7 +45,11 @@ Use regular phone intents for supported phone actions. Ordinary conversation use
 
 def host_capabilities(*, activity, proposals):
     if activity:
-        yield Capability('activity', Handler.SEARCH, Effect.READ, 'T3 project activity and status', ACTIVITY, compact_routing=ACTIVITY)
+        yield Capability('activity', Handler.SEARCH, Effect.READ, 'T3 project activity and status', ACTIVITY, compact_routing=ACTIVITY + """
+Before picking activity, identify the subject of the latest request. It must be about coding threads.
+If so include "source":"coding_threads" and "evidence" quoting the shortest verbatim phrase
+that establishes the coding context. Use earlier evidence only for a genuine follow-up.
+If no such phrase exists or a different source is needed, return intent none.""")
     yield Capability('memory', Handler.SEARCH, Effect.READ, 'saved personal information', MEMORY)
     yield Capability('analysis', Handler.ANALYZE, Effect.READ, 'complex reasoning, comparisons and planning',
                      ANALYSIS)

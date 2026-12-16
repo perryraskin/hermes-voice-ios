@@ -43,7 +43,7 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.heard()
         self.trial.config['VOICE_DIRECT_T3_ENABLED'] = True
         self.actions.catalog = capabilities(self.trial)
-        http = self.lookup_http(dict(intent='activity', group_by='count'))
+        http = self.lookup_http(dict(intent='activity', group_by='count', source='coding_threads', evidence='threads'))
         with patch('fish_trial.ask_model') as full:
             await self.actions.handle(self.device, AsyncMock(return_value='How many threads?'),
                                       caption='How many threads', http=http)
@@ -55,7 +55,9 @@ class ActionTests(IsolatedAsyncioTestCase):
     async def test_compact_never_dispatches_unapproved_operations(self):
         for result in (dict(intent='memory', terms=['anything']), dict(intent='directions', destination='A'),
                        dict(intent='weather', places=[]), dict(intent='activity', limit=-1),
-                       dict(intent='activity', group_by='count', limit=4),
+                       dict(intent='activity', group_by='count', limit=4, source='coding_threads', evidence='query'),
+                       dict(intent='activity'), dict(intent='activity', source='calendar', evidence='query'),
+                       dict(intent='activity', source='coding_threads', evidence='invented'),
                        dict(intent='reminder', title='test', due=None), ['weather']):
             with self.subTest(result=result):
                 self.assertEqual(await self.actions.predict_lookup(
@@ -64,14 +66,14 @@ class ActionTests(IsolatedAsyncioTestCase):
 
     async def test_weather_summary_requires_complete_coverage(self):
         base = dict(intent='weather', places=['Bergen'], period='tomorrow',
-                    question='Resolved question', metrics=['rain_probability'],
+                    question='Resolved question', metrics=['rain_probability'], direct=True,
                     time_detail=None, units=None)
         for changes, expected in (
             ({}, 'rain'), (dict(metrics=['high', 'low']), 'forecast'),
             (dict(period='now', metrics=['temperature']), 'forecast'),
             (dict(period='tonight', metrics=['jacket']), 'jacket'),
             (dict(metrics=['temperature'], period='now', units='Celsius'), None),
-            (dict(time_detail='afternoon'), None), (dict(period='custom'), None),
+            (dict(direct=False), None), (dict(time_detail='afternoon'), None), (dict(period='custom'), None),
             (dict(metrics=['rain_probability', 'precipitation_timing']), None),
             (dict(metrics=['high'], period='tonight'), None),
             (dict(metrics=['low'], places=['Bergen', 'Oslo']), None),
@@ -443,7 +445,10 @@ class LiveProtocolTests(AioHTTPTestCase):
             with self.subTest(event=event['type']):
                 await self.check_read(True, native=True, interrupt=event)
 
-    async def check_read(self, delegated, native=False, mute=False, interrupt=None):
+    async def test_result_waits_for_unrequested_speech_to_finish(self):
+        await self.check_read(True, native=True, overlap=True)
+
+    async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False):
         followup = asyncio.get_running_loop().create_future()
         result = asyncio.get_running_loop().create_future()
 
@@ -470,7 +475,16 @@ class LiveProtocolTests(AioHTTPTestCase):
                     ack = await socket.receive_json()
                     self.assertEqual((ack['type'], ack['delegation_id'], ack['content']),
                                      ('session.thinking.append', expected, ''))
+            if overlap:
+                started = asyncio.get_running_loop().time()
+                await socket.send_json(dict(type='session.output_audio.delta',
+                                            delta=base64.b64encode(VOICE).decode()))
+                await asyncio.sleep(.07)
+                await socket.send_json(dict(type='session.output_transcript.delta', end_ms=250,
+                                            delta='pending'))
             result.set_result(await socket.receive_json())
+            if overlap:
+                self.assertGreaterEqual(asyncio.get_running_loop().time() - started, .23)
             if interrupt:
                 await socket.send_json(interrupt)
                 packet = await socket.receive()

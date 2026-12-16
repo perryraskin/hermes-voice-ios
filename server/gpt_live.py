@@ -369,6 +369,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             pass
 
     last_speech = 0.0
+    suppressed_at = None
 
     async def deliver_analysis(identifier, result):
         # Avoid splicing a background answer into a follow-up or its reply.
@@ -658,7 +659,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
     async def receive_live():
         last_caption = None
         heard_user = False
-        nonlocal last_speech
+        nonlocal last_speech, suppressed_at
         nonlocal last_delegated, job, job_is_assignment, owner_speaking, processing_action
         while True:
             event = await events.next()
@@ -670,6 +671,11 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 continue
             if kind == 'session.output_audio.delta':
                 counters['upstream_audio'] += 1
+                if processing_action and not speech and any(decode_pcm(event.get('delta')) or b''):
+                    suppressed_at = time.monotonic()
+            elif kind == 'session.output_transcript.delta' and processing_action and not speech:
+                if str(event.get('delta', '')).strip():
+                    suppressed_at = time.monotonic()
             if (actions and owner_speaking and not processing_action
                     and not muted and capture is None and preview is None
                     and kind in ('session.output_audio.delta', 'session.output_transcript.delta')):
@@ -823,6 +829,25 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
         turn = actions.active
+        # Upstream can start speaking independently of the silent acknowledgement.
+        # Keep the playback gate closed through the tail of that speech. Wait
+        # before submitting the result, so its first syllable cannot be clipped.
+        if not speech and suppressed_at is not None:
+            started = time.monotonic()
+            version = capture_version
+            revision = actions.recording.turn_revision
+            while True:
+                now = time.monotonic()
+                delay = min(suppressed_at + .18 - now, started + 1.2 - now)
+                if delay <= 0:
+                    break
+                await asyncio.sleep(delay)
+                if (muted or upstream.closed or turn != actions.active or version != capture_version
+                        or revision != actions.recording.turn_revision):
+                    return
+            waited = round((time.monotonic() - started) * 1000)
+            if waited:
+                log.info('live suppressed speech drain_ms=%d', waited)
         sent = counters['native_sent']
         await send_update(identifier, content)
         if speech or not turn:
@@ -1049,7 +1074,7 @@ async def stream(request):
             'Use saved preferences silently. Never acknowledge setup or greet before the user speaks. '
             'Delegate requests for these capabilities to the client immediately, including short '
             'follow-ups: ' + catalog.descriptions() + '. Never invent unavailable capabilities. '
-            'After delegating, wait silently for the client update. Speak the answer first when it arrives. '
+            'Delegate silently. Do not narrate a lookup or echo the request. Begin with the result when it arrives. '
             'Answer new questions while '
             'analysis runs. Finish the current answer before sharing a background result. '
             'Let the phone handle navigation prompts and task approval. Speak returned results naturally. '

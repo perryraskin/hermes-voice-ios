@@ -14,6 +14,7 @@ from aiohttp import ClientError, ClientConnectionError, ClientResponseError, Cli
 
 from live_context import host_capabilities, query
 from voice_capabilities import Catalog, Handler
+from voice_weather import direct_fields
 from voice_actions import compact_weather, phone_capabilities, timezone, validate_action
 
 
@@ -220,11 +221,21 @@ class LiveActions:
             if not op or not op.lookup or not op.compact_routing:
                 raise ValueError('Not a supported lookup')
             if op.handler is Handler.SEARCH:
+                if op.name == 'activity':
+                    source, evidence = value.pop('source', None), value.pop('evidence', None)
+                    if (source != 'coding_threads' or not isinstance(evidence, str)
+                            or not any(c.isalnum() for c in evidence)
+                            or not any(evidence.casefold() in turn['content'].casefold()
+                                       for turn in history[-6:] if turn['role'] == 'user')):
+                        return {}
                 args = query(value)
                 return dict(intent='none', live_tool=op.name, search=args)
+            fields = direct_fields(value) if op.name == 'weather' else None
             if op.name == 'weather':
                 value = compact_weather(value)
             verdict = validate_action(value, context['latest_owner_turn'], now=now, weather=True)
+            if fields and verdict['intent'] == 'weather':
+                verdict['direct_fields'] = fields
             return dict(verdict, context=context['conversation']) if verdict['intent'] == op.name else {}
         except (ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError, AttributeError,
                 IndexError, OSError, OverflowError):
