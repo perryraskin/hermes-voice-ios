@@ -15,6 +15,15 @@ from live_actions import LiveActions
 def cases(now):
     yesterday = (now.date() - timedelta(days=1)).isoformat()
     interval = dict(since=yesterday, through=yesterday, group_by='count')
+    for first, reply, request, filters in (
+        ('What is the temperature outside?', 'Cool.', 'How many coding threads are running now? Just a number.', dict(status='running')),
+        ('Which city is in Oregon?', 'Salem.', 'Give me a count of active T3 threads.', dict(status='running')),
+        ('', '', 'How many coding runs failed yesterday?', dict(status='failed', since=yesterday, through=yesterday)),
+        ('List completed T3 threads.', 'Several.', 'How many failed instead?', dict(status='failed')),
+        ('', '', 'How many T3 threads for project Juniper are currently running?', dict(project='Juniper', status='running')),
+        ('', '', 'How many T3 threads are there in total?', {}),
+    ):
+        yield first, reply, request, 'activity', dict(group_by='count', **filters)
     for prior in ('How many of my threads are running?', 'Show only failed T3 runs.',
                   'Which coding sessions in the Atlas project are active?'):
         yield prior, 'I found two.', 'How many T3 threads were updated yesterday?', 'activity', interval

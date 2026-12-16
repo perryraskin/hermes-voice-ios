@@ -11,25 +11,21 @@ import tiktoken
 
 from voice_capabilities import Capability, Effect, Handler
 
-ACTIVITY = """Only for software project work history and coding agent status use {"intent":"activity"}.
-This source indexes T3 coding threads only. It has no calendar, personal tasks, inbox or device state.
-Do not infer that personal planning or scheduling is about software development.
-Choose the output shape first. For individual threads use {"intent":"activity","group_by":null}
-and a limit if a list size was specified. For totals use "group_by":"count" without a limit.
-For an explicit breakdown choose "group_by" of project, status or date.
-A date filter alone never requests a breakdown.
-Terms match literal thread titles: never use generic words
-for the resource type or platform name. Only use terms for explicitly requested title subject matter.
-Do not include terms when asking for the most recent items without a subject.
-Interpret a self-contained question independently. Start each query with no filters.
-Only inherit a previous restriction if a reference in the latest request actually requires it.
-A topic in common is not an instruction to narrow the new query. A time interval describes
-updates, not run state. Do not set status without a requested state.
-Include optional filters only when requested. Resolve dates from local_clock and timezone.
-Use since and through as inclusive YYYY-MM-DD dates of last update, project as a project
-name fragment, status as the latest run state, terms as a list of alternative keywords
-for titles, and limit only for a user-requested number of results. Set oldest_first true
-for chronological order. Omit terms for broad summaries. Never use the question as a keyword."""
+ACTIVITY = """Only for coding thread history and coding agent status, use intent activity.
+T3 is the platform hosting all threads, never a project, term or filter.
+No calendar, calls, personal tasks, inbox or device state. For those use intent none.
+For a total use group_by count.
+Fill requested filters without losing group_by. For a list use group_by null.
+Determine the scope BEFORE the output shape. Include all five fields even when null:
+status (latest run state: running, completed, failed, interrupted, cancelled or null for all states),
+project (project name fragment or null), since and through (inclusive YYYY-MM-DD dates of last
+update, null if unrestricted), group_by (count for one total, project/status/date for explicit
+breakdowns, null for individual records). A single total can be filtered by status, project and date.
+Retain every restriction even for a short answer. Dates alone do not imply status or grouping.
+Reset all filters on a self-contained question. Inherit only missing context on an elliptical follow-up. Resolve relative dates using local_clock and timezone.
+Optional terms are alternative literal title keywords for an explicit topic only. Exclude the
+platform name, resource type, generic words and unrelated context. Use limit only for a requested list
+size. For chronological order add oldest_first true."""
 MEMORY = """Only to retrieve an existing personal fact or preference from saved notes use {"intent":"memory"}.
 This is a read-only source. Never use it to save information, create a task or request a notification.
 Include "terms" as a JSON array of distinctive single subject keywords for relevant facts. Resolve follow-ups from the conversation."""
@@ -47,6 +43,8 @@ Use regular phone intents for supported phone actions. Ordinary conversation use
 def host_capabilities(*, activity, proposals):
     if activity:
         yield Capability('activity', Handler.SEARCH, Effect.READ, 'T3 project activity and status', ACTIVITY, compact_routing=ACTIVITY + """
+Required shape: {"intent":"activity","source":"coding_threads","evidence":"exact user excerpt","status":null,"project":null,"since":null,"through":null,"group_by":"count","limit":null}.
+For individual records set group_by null and fill limit when a list size is specified. Never combine a total with limit.
 Before picking activity, identify the subject of the latest request. It must be about coding threads.
 If so include "source":"coding_threads" and "evidence" quoting the shortest verbatim phrase
 that establishes the coding context. Use earlier evidence only for a genuine follow-up.
@@ -159,12 +157,17 @@ def lookup(kind, config, args, zone):
         else:
             return {'unavailable': kind}
         result = dict(source=kind, local_time=datetime.now(zone).isoformat(), matches=len(rows))
+        if kind == 'activity':
+            result['filters'] = {k: args[k] for k in ('status', 'project', 'since', 'through', 'terms')
+                                 if k in args}
         if kind == 'memory' and partial:
             result['partial'] = True
         group = args.get('group_by')
         if group:
             result['group_by'] = group
             if group == 'count':
+                if not args.get('status'):
+                    result['by_status'] = dict(Counter(row['status'] or 'unknown' for row in rows))
                 return result
             counts = Counter(row['updated'].split('T')[0] if group == 'date' else row[group] for row in rows)
             rows = [{group: key, 'count': count} for key, count in counts.items()]
@@ -200,4 +203,10 @@ def commentary(data):
 
 
 def search_commentary(*args):
-    return commentary(lookup(*args))
+    data = lookup(*args)
+    if data.get('source') == 'activity':
+        data['scope'] = ('Use only counts that match the requested filters. For a requested state use '
+                         'its by_status count when provided. Missing states count as zero. '
+                         'Disclose any unsupported restriction instead of reporting a broader total.')
+    message = commentary(data)
+    return message if fits_commentary(message) else commentary({'unavailable': data.get('source')})

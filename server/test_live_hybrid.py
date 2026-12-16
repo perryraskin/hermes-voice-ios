@@ -63,6 +63,40 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_args.args[0], 'second')
         self.assertIn('Verified comparison', send.await_args.args[1])
 
+    async def test_analysis_delivery_budget(self):
+        long = 'Long answer. ' * 1000
+        for replies, expected in [
+                (['Short answer'], 'Short answer'),
+                ([long, 'A shorter comparison'], 'A shorter comparison'),
+                ([long, long], 'could not be completed'),
+                ([long, '  '], 'could not be completed'),
+                ([long, asyncio.TimeoutError()], 'could not be completed')]:
+            send = AsyncMock()
+            worker = live_hybrid.Analysis(None, {}, send)
+            with patch('fish_trial.ask_model', side_effect=replies) as ask:
+                await worker.run('job', ['private question'])
+            self.assertEqual(ask.await_count, len(replies))
+            if len(replies) > 1:
+                self.assertNotIn('private question', ask.await_args.args[2])
+            send.assert_awaited_once()
+            self.assertIn(expected, send.await_args.args[1])
+            self.assertTrue(live_context.fits_commentary(send.await_args.args[1]))
+
+    async def test_cancel_during_summary(self):
+        started = asyncio.Event()
+        async def ask(*args):
+            started.set()
+            await asyncio.Future()
+
+        send = AsyncMock()
+        worker = live_hybrid.Analysis(None, {}, send)
+        with patch.object(live_hybrid, 'analyze', return_value='long ' * 2000), \
+             patch('fish_trial.ask_model', side_effect=ask):
+            await worker.start('job', [])
+            await asyncio.wait_for(started.wait(), 1)
+            await worker.close()
+        send.assert_not_awaited()
+
     async def test_analysis_error_is_reported(self):
         send = AsyncMock()
         worker = live_hybrid.Analysis(None, {}, send)

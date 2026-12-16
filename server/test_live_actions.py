@@ -71,7 +71,8 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.heard()
         self.trial.config['VOICE_DIRECT_T3_ENABLED'] = True
         self.actions.catalog = capabilities(self.trial)
-        http = self.lookup_http(dict(intent='activity', group_by='count', source='coding_threads', evidence='threads'))
+        http = self.lookup_http(dict(intent='activity', group_by='count', source='coding_threads', evidence='threads',
+                                     project=None, since=None, through=None, status=None))
         with patch('fish_trial.ask_model') as full:
             await self.actions.handle(self.device, AsyncMock(return_value='How many threads?'),
                                       caption='How many threads', http=http)
@@ -83,7 +84,9 @@ class ActionTests(IsolatedAsyncioTestCase):
     async def test_compact_never_dispatches_unapproved_operations(self):
         for result in (dict(intent='memory', terms=['anything']), dict(intent='directions', destination='A'),
                        dict(intent='weather', places=[]), dict(intent='activity', limit=-1),
-                       dict(intent='activity', group_by='count', limit=4, source='coding_threads', evidence='query'),
+                       dict(intent='activity', group_by='count', limit=4, source='coding_threads',
+                            project=None, since=None, through=None, status=None, evidence='query'),
+                       dict(intent='activity', group_by='count', source='coding_threads', evidence='query'),
                        dict(intent='activity'), dict(intent='activity', source='calendar', evidence='query'),
                        dict(intent='activity', source='coding_threads', evidence='invented'),
                        dict(intent='reminder', title='test', due=None), ['weather']):
@@ -507,12 +510,13 @@ class LiveProtocolTests(AioHTTPTestCase):
                 started = asyncio.get_running_loop().time()
                 await socket.send_json(dict(type='session.output_audio.delta',
                                             delta=base64.b64encode(VOICE).decode()))
-                await asyncio.sleep(.07)
-                await socket.send_json(dict(type='session.output_transcript.delta', end_ms=250,
-                                            delta='pending'))
+                for i in range(13):
+                    await asyncio.sleep(.1)
+                    await socket.send_json(dict(type='session.output_transcript.delta', end_ms=250 + i*100,
+                                                delta='pending'))
             result.set_result(await socket.receive_json())
             if overlap:
-                self.assertGreaterEqual(asyncio.get_running_loop().time() - started, .23)
+                self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.46)
             if interrupt:
                 await socket.send_json(interrupt)
                 packet = await socket.receive()
@@ -547,7 +551,7 @@ class LiveProtocolTests(AioHTTPTestCase):
                     await socket.receive_json()
                     for i, data in enumerate((VOICE, QUIET), 1):
                         await socket.send_json(dict(type='audio', sequence=i, audio=base64.b64encode(data).decode()))
-                    reply = await asyncio.wait_for(result, 2)
+                    reply = await asyncio.wait_for(result, 4 if overlap else 2)
                     self.assertEqual(reply['delegation_id'], 'd' if delegated else None)
                     speak.assert_not_called()
                     self.assertIn('Test project', reply['content'])

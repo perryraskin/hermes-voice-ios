@@ -230,6 +230,8 @@ class LiveActions:
                 raise ValueError('Not a supported lookup')
             if op.handler is Handler.SEARCH:
                 if op.name == 'activity':
+                    if not {'status', 'project', 'since', 'through', 'group_by'} <= value.keys():
+                        return {}
                     source, evidence = value.pop('source', None), value.pop('evidence', None)
                     if (source != 'coding_threads' or not isinstance(evidence, str)
                             or not any(c.isalnum() for c in evidence)

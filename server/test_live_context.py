@@ -48,6 +48,28 @@ class SearchTests(TestCase):
         self.assertNotIn('results', self.search(group_by='count'))
         self.assertEqual(result['matches'], 24)
 
+    def test_count_scope_and_status_totals_follow_the_index(self):
+        with self.subTest('all states'):
+            counts = self.search(group_by='count')
+            self.assertEqual(counts['filters'], {})
+            self.assertEqual(counts['by_status'], {'completed': 1, 'unknown': 23})
+            self.assertEqual(sum(counts['by_status'].values()), counts['matches'])
+        with self.subTest('time window'):
+            limited = self.search(group_by='count', since='2025-02-02')
+            self.assertEqual(limited['by_status'], {'unknown': 23})
+            self.assertEqual(limited['filters'], {'since': '2025-02-02'})
+        with self.subTest('one state'):
+            exact = self.search(group_by='count', status='completed')
+            self.assertNotIn('by_status', exact)
+            self.assertEqual(exact['filters'], {'status': 'completed'})
+            self.assertEqual(exact['matches'], 1)
+
+    def test_oversized_filters_do_not_break_live_session(self):
+        message = live_context.search_commentary('activity', self.config,
+                    dict(group_by='count', project='large ' * 900), timezone.utc)
+        self.assertTrue(live_context.fits_commentary(message))
+        self.assertIn('unavailable', message)
+
     def test_invalid_filter_and_disabled_access(self):
         for args in [dict(limit=True), dict(since='bad'), dict(terms='word'), dict(sql='DROP TABLE')]:
             with self.assertRaises(ValueError):
