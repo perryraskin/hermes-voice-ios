@@ -27,6 +27,7 @@ class Recording:
         self.turn_revision += 1
         self.pcm = bytearray()
         self.quiet = 0
+        self.quiet_turn = None
         self.voiced = 0
         self.invalid = False
         self.failure = None
@@ -47,6 +48,8 @@ class Recording:
             self.revision += 1
         else:
             self.quiet += len(pcm)
+            if self.quiet >= 26400 and self.voiced >= 4800:
+                self.quiet_turn = self.turn_revision
         self.pcm.extend(pcm)
         if not self.voiced:
             del self.pcm[:-24000]
@@ -61,6 +64,11 @@ class Recording:
                 break
             if self.quiet >= 26400 and self.voiced >= 4800:
                 return bytes(self.pcm), self.revision
+            if self.quiet_turn == self.turn_revision:
+                # A complete pause was observed while the upstream model was
+                # deciding. Keep the entire recording, including later noise.
+                # The sentinel prevents this capture authorizing any write.
+                return bytes(self.pcm), None
             await asyncio.sleep(.05)
         self.failure = self.failure or ('too_short' if self.voiced < 4800 else 'no_quiet_end')
         raise ValueError('Incomplete microphone turn')

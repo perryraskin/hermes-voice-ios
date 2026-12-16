@@ -593,6 +593,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
 
     async def receive_live():
         last_caption = None
+        heard_user = False
         nonlocal last_speech
         nonlocal last_delegated, job, job_is_assignment, owner_speaking, processing_action
         while True:
@@ -600,6 +601,9 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             if event is None:
                 return
             kind = event['type']
+            if actions and not heard_user and kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
+                # Startup preference context is silent, never a request to speak.
+                continue
             if kind == 'session.output_audio.delta':
                 counters['upstream_audio'] += 1
             if (actions and owner_speaking and not processing_action
@@ -655,6 +659,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         if not any(c.isalnum() for c in delta):
                             continue
                         if actions:
+                            heard_user = True
                             actions.recording.turn_revision += 1
                             if not owner_speaking or processing_action:
                                 actions.invalidate()
@@ -890,7 +895,8 @@ async def stream(request):
     if direct:
         instructions = (
             'You are Hermes. Answer everyday conversation and general knowledge directly. '
-            'Use saved preferences when relevant. Delegate substantial analysis, detailed planning, '
+            'Use saved preferences silently. Never acknowledge setup or greet before the user speaks. '
+            'Delegate substantial analysis, detailed planning, '
             'research, and complex comparisons to Hermes. After delegating, wait silently for the '
             'client update before speaking. Answer new questions while analysis runs. Finish the '
             'current answer before sharing a background result, then clearly change topics. '

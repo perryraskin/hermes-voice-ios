@@ -76,6 +76,19 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.actions.superseded)
         self.device.send_json.assert_not_awaited()
 
+    async def test_pause_followed_by_noise_is_read_only(self):
+        self.heard()
+        self.recording.append(VOICE, 3)
+        pcm, revision = await self.recording.finish()
+        self.assertEqual(pcm, VOICE + QUIET + VOICE)
+        self.assertIsNone(revision)
+        with patch('fish_trial.ask_model', return_value='{"intent":"directions","destination":"park"}'):
+            await self.actions.handle(self.device, AsyncMock(return_value='Take me to the park'))
+        self.device.send_json.assert_not_awaited()
+        self.assertTrue(self.actions.superseded)
+        self.recording.turn_revision += 1
+        self.assertNotEqual(self.recording.turn_revision, self.recording.quiet_turn)
+
     async def test_noise_cannot_authorize_write(self):
         self.heard()
         async def finalize(pcm):
@@ -346,6 +359,9 @@ class LiveProtocolTests(AioHTTPTestCase):
             await socket.prepare(request)
             await socket.receive_json()
             await socket.send_json({'type': 'session.started'})
+            await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
+            await socket.send_json({'type': 'session.output_transcript.delta', 'end_ms': 50,
+                                    'delta': 'An unwanted setup acknowledgment.'})
             await socket.receive_json()
             await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 200,
                                     'delta': 'Explain how rainbows form.'})
