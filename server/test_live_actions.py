@@ -10,7 +10,7 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer
 import gpt_live
 import jarvis
 from app import create_app
-from fish_trial import FishTrial
+from fish_trial import FishTrial, direct_route, route_final
 from live_actions import LiveActions, capabilities, caption_key
 
 VOICE = b'\x00\x04' * 4800
@@ -667,6 +667,90 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.actions.live_tool, 'draft')
         self.device.send_json.assert_not_awaited()
         self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
+    async def test_direct_route_requires_explicit_grounded_final_turn(self):
+        turn = 'Please navigate to City Hall in Dover.'
+        valid = dict(issues=[], purpose='navigation_now', target='public_place',
+                     permission='navigate', place='City Hall in Dover')
+        with patch('live_context.compact_json') as classify:
+            for change in [dict(place='City Hall'), dict(place='over'), dict(permission='drive'),
+                           dict(permission='City'), dict(target='personal'), dict(issues=['correction']),
+                           dict(expansion='Different Town'), dict(purpose='discussion'), dict(tool='lights')]:
+                classify.return_value = valid | change
+                self.assertIsNone(await direct_route(None, {}, [], turn))
+            classify.return_value = valid
+            self.assertIsNone(await direct_route(None, {}, [], turn + ' Actually never mind.'))
+            value = await direct_route(None, {}, [], turn)
+            self.assertEqual(json.loads(value), dict(intent='directions', destination=valid['place']))
+            classify.return_value = valid | dict(place='SFO', expansion='San Francisco Airport')
+            self.assertIsNone(await direct_route(None, {}, [], 'Please navigate to SFO.'))
+
+    async def test_direct_route_wins_only_after_final_audio_and_requires_ack(self):
+        self.heard()
+        text = 'Take me to the science museum'
+        http = self.lookup_http(dict(issues=[], purpose='navigation_now', target='public_place',
+                                     permission='Take me', place='the science museum'))
+        cancelled = asyncio.Event()
+        async def slow(*args):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        async def accept(event):
+            self.assertEqual(event['text'], text)
+            self.assertTrue(self.trial.acknowledge_navigation(self.actions.sid, event['id']))
+        self.device.send_json.side_effect = accept
+        with patch('fish_trial.ask_model', side_effect=slow):
+            await asyncio.wait_for(self.actions.handle(self.device, AsyncMock(return_value=text), http=http), 1)
+        self.assertTrue(cancelled.is_set())
+        self.device.send_json.assert_awaited_once()
+
+    async def test_late_speech_blocks_direct_directions(self):
+        self.heard()
+        self.trial.config['OPENAI_API_KEY'] = 'test'
+        async def corrected(*args):
+            self.recording.append(VOICE, 3)
+            return '{"intent":"directions","destination":"Oak Park"}'
+        async def wait(*args):
+            await asyncio.Future()
+        with patch('fish_trial.direct_route', side_effect=corrected), \
+             patch('fish_trial.ask_model', side_effect=wait):
+            await asyncio.wait_for(self.actions.handle(self.device,
+                AsyncMock(return_value='Take me to Oak Park'), http=object()), 1)
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
+    async def test_declined_direct_request_keeps_full_decision(self):
+        with patch('fish_trial.direct_route', return_value=None), \
+             patch('fish_trial.ask_model', return_value='{"intent":"clarify"}') as full:
+            self.assertEqual(await route_final(None, {}, '', 2, [], 'somewhere'), '{"intent":"clarify"}')
+            full.assert_awaited_once()
+
+    async def test_direct_route_never_runs_on_speculation_or_pending_choices(self):
+        self.trial.config['OPENAI_API_KEY'] = 'test'
+        history = [dict(role='user', content='Navigate to the waterfront')]
+        with patch('fish_trial.route_final') as race, \
+             patch('fish_trial.ask_model', return_value='{"intent":"none"}'), \
+             patch.object(self.trial, 'navigation_options', side_effect=[[], ['Waterfront Park'], []]):
+            for digest in (None, 'a' * 64, 'b' * 64):
+                if digest and digest.startswith('b'):
+                    self.trial.config['LIVE_DIRECT_ROUTE'] = False
+                await self.trial.classify_navigation(self.actions.sid, digest, history, 0,
+                    contextual=True, live_catalog=self.actions.catalog, shared_http=object())
+            race.assert_not_awaited()
+
+    async def test_full_route_wins_without_waiting_for_slow_direct_check(self):
+        stopped = asyncio.Event()
+        async def slow(*args):
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+        with patch('fish_trial.direct_route', side_effect=slow), \
+             patch('fish_trial.ask_model', return_value='{"intent":"none"}'):
+            result = await asyncio.wait_for(route_final(None, {}, '', 2, [], 'hello'), 1)
+            self.assertEqual(result, '{"intent":"none"}')
+            self.assertTrue(stopped.is_set())
 
     async def test_verified_navigation_and_session_revocation(self):
         self.heard()
