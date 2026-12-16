@@ -5,6 +5,7 @@ from datetime import date, datetime
 import json
 from pathlib import Path
 import sqlite3
+import unicodedata
 
 import tiktoken
 
@@ -116,12 +117,37 @@ def matches(text, args):
     return not args.get('terms') or any(term.casefold() in text.casefold() for term in args['terms'])
 
 
+def memory_key(text):
+    folded = unicodedata.normalize('NFD', text.casefold())
+    return ' '.join(''.join(c for c in folded if not unicodedata.combining(c)).split())
+
+
 def memories(args):
     home = Path.home() / '.hermes/profiles/voice/memories'
+    terms = {memory_key(term) for term in args.get('terms', [])}
+    if '' in terms:
+        raise ValueError('Empty memory term')
+    ranked = {}
+    loaded = 0
     for name in ('MEMORY.md', 'USER.md'):
-        for line in (home / name).read_text().splitlines():
-            if line.strip() and matches(line, args):
-                yield line.strip()
+        try:
+            lines = (home / name).read_text().splitlines()
+        except (OSError, UnicodeError):
+            continue
+        loaded += 1
+        for line in lines:
+            note = line.strip()
+            if not note or note == '§':
+                continue
+            key = memory_key(note)
+            score = sum(term in key for term in terms)
+            if terms and not score:
+                continue
+            # Preserve conflicting entries. Deduplicate exact repetitions only.
+            ranked[note] = score
+    if not loaded:
+        raise FileNotFoundError('Voice profile unavailable')
+    return sorted(ranked, key=ranked.get, reverse=True), loaded < 2
 
 
 def lookup(kind, config, args, zone):
@@ -129,10 +155,12 @@ def lookup(kind, config, args, zone):
         if kind == 'activity' and config.get('VOICE_DIRECT_T3_ENABLED') is True:
             rows = list(threads(config, zone, args))
         elif kind == 'memory':
-            rows = list(memories(args))
+            rows, partial = memories(args)
         else:
             return {'unavailable': kind}
         result = dict(source=kind, local_time=datetime.now(zone).isoformat(), matches=len(rows))
+        if kind == 'memory' and partial:
+            result['partial'] = True
         group = args.get('group_by')
         if group:
             result['group_by'] = group

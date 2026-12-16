@@ -710,9 +710,10 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         elapsed_ms = round((last_speech - last_caption) * 1000)
                         log.info('%s last_caption_to_first_pcm_ms=%d', engine, elapsed_ms)
                         last_caption = None
+                    turn = actions.active if actions else None
                     await device.send_json({'type': 'pcm_audio', 'audio': audio})
-                    if actions and elapsed_ms is not None:
-                        actions.record_first_pcm(elapsed_ms)
+                    if turn and turn == actions.active and elapsed_ms is not None:
+                        actions.record_first_pcm(elapsed_ms, last_speech)
                     counters['native_sent'] += 1
             elif kind in ('session.input_transcript.delta', 'session.output_transcript.delta'):
                 role = 'user' if kind == 'session.input_transcript.delta' else 'assistant'
@@ -829,6 +830,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             recovery.cancel()
             await asyncio.gather(recovery, return_exceptions=True)
         turn = actions.active
+        actions.result_ready = time.monotonic()
         # Upstream can start speaking independently of the silent acknowledgement.
         # Keep the playback gate closed through the tail of that speech. Wait
         # before submitting the result, so its first syllable cannot be clipped.
@@ -849,6 +851,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             if waited:
                 log.info('live suppressed speech drain_ms=%d', waited)
         sent = counters['native_sent']
+        actions.result_sent = time.monotonic()
         await send_update(identifier, content)
         if speech or not turn:
             return

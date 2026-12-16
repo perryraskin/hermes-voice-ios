@@ -26,6 +26,34 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.device = AsyncMock()
         self.recording = self.actions.recording
 
+    async def test_receipt_waiters_are_scoped_and_cleaned_up(self):
+        trial = self.trial
+        a, b, other = [asyncio.create_task(trial.wait_for_receipt(sid, 'turn', 10))
+                       for sid in ('A', 'A', 'B')]
+        await asyncio.sleep(0)
+        trial.receipt_changed('A', 'turn')
+        await asyncio.wait_for(asyncio.gather(a, b), .5)
+        self.assertFalse(other.done())
+        other.cancel()
+        await asyncio.gather(other, return_exceptions=True)
+        await trial.wait_for_receipt('C', 'turn', .001)
+        self.assertEqual(trial.receipt_waiters, {})
+
+    async def test_delivery_timing_stays_with_first_packet(self):
+        self.heard()
+        with patch('fish_trial.ask_model', return_value='{"intent":"memory"}'):
+            await self.actions.handle(self.device, AsyncMock(return_value='Look that up'))
+        self.actions.route_finished = 10
+        self.actions.result_ready = 10.25
+        self.actions.result_sent = 10.5
+        self.actions.record_first_pcm(1520, 11)
+        self.actions.record_first_pcm(3000, 13)
+        fields = json.loads(self.trial.db.execute('SELECT fields FROM fish_timing').fetchone()[0])
+        self.assertEqual(fields['last_caption_to_first_pcm_ms'], 1520)
+        self.assertEqual(fields['route_to_result_ms'], 250)
+        self.assertEqual(fields['result_gate_ms'], 250)
+        self.assertEqual(fields['result_to_pcm_ms'], 500)
+
     def heard(self):
         self.recording.append(VOICE, 1)
         self.recording.append(QUIET, 2)

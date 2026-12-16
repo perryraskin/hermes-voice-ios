@@ -210,6 +210,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         self.db.execute('CREATE TABLE IF NOT EXISTS fish_navigation_matches(session TEXT PRIMARY KEY,at REAL,query TEXT,candidates TEXT,verdict TEXT)')
         self.db.execute('DELETE FROM fish_navigation_matches WHERE at<?',(time.time()-7*86400,))
         self.db.commit()
+        self.receipt_waiters = {}
         self.runs={};self.created=[];self.session_locks={};self.intents={}
         self.last_holding_lines = {}
         self.db.execute("CREATE TABLE IF NOT EXISTS fish_speed(session TEXT PRIMARY KEY, enabled INTEGER)")
@@ -659,6 +660,27 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             {'sid':sid,'digest':digest,'now':time.time()}
         ).fetchone())
 
+    def receipt_changed(self, sid, digest):
+        # A notification is only a wakeup. SQLite remains the authority.
+        for waiter in self.receipt_waiters.pop((sid, digest), ()):
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def wait_for_receipt(self, sid, digest, timeout):
+        # A separate process can also write receipts, so retain bounded polling.
+        key = (sid, digest)
+        waiter = asyncio.get_running_loop().create_future()
+        pending = self.receipt_waiters.setdefault(key, set())
+        pending.add(waiter)
+        try:
+            await asyncio.wait_for(waiter, timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            pending.discard(waiter)
+            if not pending and self.receipt_waiters.get(key) is pending:
+                del self.receipt_waiters[key]
+
     def acknowledge_navigation(self, sid, digest):
         """The phone accepted the current verdict. An already accepted ACK is recoverable."""
         key = {'sid': sid, 'digest': digest, 'now': time.time()}
@@ -672,6 +694,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 + current + " AND state='waiting')", key).rowcount
             if taken:
                 self.db.execute('DELETE FROM fish_navigation_options WHERE session=?', (sid,))
+                self.receipt_changed(sid, digest)
                 return True
             return self.db.execute("SELECT 1" + current + " AND state='delivered'", key).fetchone() is not None
 
@@ -719,6 +742,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                                     (row[0], digest, secrets.token_urlsafe(24)))
             if not taken:
                 raise web.HTTPConflict()
+            self.receipt_changed(row[0], digest)
             return web.Response(status=204)
         if not isinstance(answer, str) or not 0 < len(answer.strip()) <= 500:
             raise web.HTTPBadRequest()
@@ -752,6 +776,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                                     (row[0], digest, secrets.token_urlsafe(24)))
             if not taken and not self.db.execute("SELECT 1"+active_turn, key).fetchone():
                 raise web.HTTPConflict()
+        self.receipt_changed(row[0], digest)
         return web.Response(status=204)
 
     async def interpret_weather(self, sid, digest, readings):
@@ -818,6 +843,8 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             self.db.execute('INSERT INTO fish_deferred(session,digest,nonce) VALUES(?,?,?)',
                             (row[0], digest, secrets.token_urlsafe(24)))
 
+        self.receipt_changed(row[0], digest)
+
         def active():
             key['now'] = time.time()
             return bool(self.db.execute(
@@ -839,6 +866,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             else:
                 self.db.execute("UPDATE fish_runs SET status='failed',response=? WHERE session=? AND digest=?",
                                 (LIGHTS_UNCERTAIN, row[0], digest))
+        self.receipt_changed(row[0], digest)
         return web.Response(status=204)
 
     async def navigation_ack(self,request):
@@ -1065,7 +1093,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             if time.time()>=deadline:
                 self.db.execute("UPDATE fish_navigation SET state='expired' WHERE session=? AND digest=? AND state='waiting'",(sid,digest));self.db.commit()
                 continue
-            await asyncio.sleep(.1)
+            await self.wait_for_receipt(sid, digest, .1)
 
     async def resolve_navigation(self,request):
         # Device-authenticated. The phone found these places; the model only

@@ -140,6 +140,7 @@ class LiveActions:
         self.history = deque(maxlen=6)
         self.number = 0
         self.active = None
+        self.route_finished = self.result_ready = self.result_sent = None
         self.lights = trial.lights.ready
         with trial.db:
             # Standalone Live users may never open a regular Fish conversation
@@ -166,16 +167,23 @@ class LiveActions:
                                       (self.sid, self.active))
             self.active = None
 
-    def record_first_pcm(self, elapsed_ms):
+    def record_first_pcm(self, elapsed_ms, received_at=None):
         # Enrich the verified turn in place. Never reset the timing row's
         # creation time, export a second event or attribute it to another turn.
         if self.active is None:
             return
+        fields = {'last_caption_to_first_pcm_ms': elapsed_ms}
+        if self.route_finished and self.result_ready and self.result_sent:
+            fields.update(
+                route_to_result_ms=round((self.result_ready - self.route_finished) * 1000),
+                result_gate_ms=round((self.result_sent - self.result_ready) * 1000),
+                result_to_pcm_ms=round(((received_at or time.monotonic()) - self.result_sent) * 1000))
         try:
             with self.trial.db:
                 self.trial.db.execute(
-                    "UPDATE fish_timing SET fields=json_insert(fields,'$.last_caption_to_first_pcm_ms',?) "
-                    "WHERE session=? AND digest=?", (elapsed_ms, self.sid, self.active))
+                    "UPDATE fish_timing SET fields=json_patch(fields,?) WHERE session=? AND digest=? "
+                    "AND json_extract(fields,'$.last_caption_to_first_pcm_ms') IS NULL",
+                    (json.dumps(fields), self.sid, self.active))
         except sqlite3.Error:
             LOG.warning('Could not record first audio timing')
 
@@ -327,6 +335,7 @@ class LiveActions:
         if not self.trial.note_owner_turn(self.sid, digest, self.number, time.time()):
             return ''
         self.active = digest
+        self.route_finished = self.result_ready = self.result_sent = None
         turn = {'role': 'user', 'content': text}
         verdict = await self.trial.navigation_turn(self.sid, digest, [*prior, turn],
                                                    weather_enabled=True, reminder_enabled=True,
@@ -359,6 +368,7 @@ class LiveActions:
         self.history.append(turn)
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})
+        self.route_finished = time.monotonic()
         self.trial.report(self.sid, digest, {
             'pipeline': self.pipeline, 'path': self.live_tool or kind, 'lookup_reuse': reuse,
             'compact_lookup': compact and prediction is not None,
@@ -391,5 +401,5 @@ class LiveActions:
                     self.trial.db.execute('UPDATE fish_deferred SET claimed=1 WHERE session=? AND digest=?',
                                           (self.sid, digest))
                 return result[1]
-            await asyncio.sleep(.08)
+            await self.trial.wait_for_receipt(self.sid, digest, .08)
         return "I couldn't confirm the result. Please check before trying again." if self.active == digest else ''

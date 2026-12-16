@@ -63,3 +63,19 @@ class SearchTests(TestCase):
         with patch.object(Path, 'home', return_value=self.home):
             result = live_context.lookup('memory', {}, {'terms': ['WATER']}, timezone.utc)
         self.assertEqual(result['results'], ['Prefers watercolor'])
+
+    def test_memory_ranking_and_partial_sources(self):
+        directory = self.home / '.hermes/profiles/voice/memories'
+        directory.mkdir(parents=True)
+        with patch.object(Path, 'home', return_value=self.home):
+            args = dict(terms=['cafe', 'vanilla'])
+            self.assertIn('unavailable', live_context.lookup('memory', {}, args, timezone.utc))
+            (directory / 'USER.md').write_text('Café mocha\n§\nVanilla café\nVanilla café\nElsewhere')
+            partial = live_context.lookup('memory', {}, args, timezone.utc)
+            self.assertTrue(partial['partial'])
+            self.assertEqual(partial['results'], ['Vanilla café', 'Café mocha'])
+            (directory / 'MEMORY.md').write_text('Café mocha\nVanilla tea')
+            complete = live_context.lookup('memory', {}, args, timezone.utc)
+            self.assertNotIn('partial', complete)
+            self.assertEqual(complete['matches'], 3)
+            self.assertNotIn('§', live_context.lookup('memory', {}, {}, timezone.utc)['results'])

@@ -38,6 +38,10 @@ Memory search reads the voice profile’s MEMORY.md and USER.md and shares match
 
 Ask for background work in the conversation. For example, say “Have Hermes investigate slow startup and prepare a report.” Review the proposed task, then repeat the spoken confirmation challenge or choose Submit task. Discard cancels it. The idle Record task control is gone. No recording command or end phrase is required.
 
+Verified phone actions wake their waiting turn immediately when a receipt arrives in the same process. SQLite still determines whether the result belongs to the current turn. A periodic check handles receipts from another process. For verified native replies the local timing row splits the wait after routing into `route_to_result_ms` (tool or phone), `result_gate_ms` (playback hold) and `result_to_pcm_ms` (submission to first non-silent audio at the host). These measurements do not include the phone speaker delay.
+
+Saved-note searches use only the voice profile’s MEMORY.md and USER.md. Matching ignores case and accents, ranks lines by the number of distinct matching terms, and collapses identical entries. If one file is unavailable, the result is marked partial. A missing profile is reported as unavailable.
+
 ### Repeating the Live checks
 
 - Run `python3 server/live_lookup_probe.py` in the host environment for 36 billable, synthetic classification requests. It checks lookup arguments, which forecast details the phone can answer, and when to use the full route. A mismatch includes an unnecessary fallback. Cloud model results can vary between runs. It uses an in-memory database and never executes tools.
