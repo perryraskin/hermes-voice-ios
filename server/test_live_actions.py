@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientConnectionError, web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
@@ -29,6 +29,46 @@ class ActionTests(IsolatedAsyncioTestCase):
     def heard(self):
         self.recording.append(VOICE, 1)
         self.recording.append(QUIET, 2)
+
+    def lookup_http(self, value):
+        self.trial.config['OPENAI_API_KEY'] = 'test'
+        http = MagicMock()
+        response = MagicMock()
+        response.json = AsyncMock(return_value={'choices': [
+            {'finish_reason': 'stop', 'message': {'content': json.dumps(value)}}]})
+        http.post.return_value.__aenter__.return_value = response
+        return http
+
+    async def test_compact_read_requires_matching_final_and_validated_arguments(self):
+        self.heard()
+        self.trial.config['VOICE_DIRECT_T3_ENABLED'] = True
+        self.actions.catalog = capabilities(self.trial)
+        http = self.lookup_http(dict(intent='activity', group_by='count'))
+        with patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, AsyncMock(return_value='How many threads?'),
+                                      caption='How many threads', http=http)
+        full.assert_not_called()
+        self.assertEqual(self.actions.search, {'group_by': 'count'})
+        self.device.send_json.assert_not_awaited()
+        self.assertFalse(http.post.call_args.kwargs['json']['store'])
+
+    async def test_compact_never_dispatches_unapproved_operations(self):
+        for result in (dict(intent='memory', terms=['anything']), dict(intent='directions', destination='A'),
+                       dict(intent='weather', places=[]), dict(intent='activity', limit=-1),
+                       dict(intent='reminder', title='test', due=None), ['weather']):
+            with self.subTest(result=result):
+                self.assertEqual(await self.actions.predict_lookup(
+                    self.lookup_http(result), [dict(role='user', content='query')]), {})
+        self.assertFalse(self.trial.db.execute('SELECT 1 FROM fish_navigation').fetchone())
+
+    async def test_compact_correction_uses_full_route(self):
+        self.heard()
+        http = self.lookup_http(dict(intent='weather', place='Quito', period='now', question='forecast'))
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}') as full:
+            await self.actions.handle(self.device, AsyncMock(return_value='Actually, never mind.'),
+                                      caption='Forecast in Quito', http=http)
+        full.assert_awaited_once()
+        self.device.send_json.assert_not_awaited()
 
     async def test_lookup_prediction_has_no_side_effect_before_final(self):
         self.heard()
@@ -126,6 +166,24 @@ class ActionTests(IsolatedAsyncioTestCase):
         finalize.assert_awaited_once()
         model.assert_not_awaited()
         self.device.send_json.assert_not_awaited()
+
+    async def test_correction_waits_for_late_words_and_full_pause(self):
+        self.heard()
+        settling = asyncio.create_task(self.recording.settle_correction(stable=.12))
+        try:
+            for _ in range(3):
+                await asyncio.sleep(.05)
+                self.recording.turn_revision += 1
+                self.assertFalse(settling.done())
+            self.recording.append(VOICE, 3)
+            await asyncio.sleep(.16)
+            self.assertFalse(settling.done())
+            self.recording.append(QUIET, 4)
+            await asyncio.wait_for(settling, 1)
+            self.assertEqual(self.recording.pcm, (VOICE + QUIET) * 2)
+        finally:
+            settling.cancel()
+            await asyncio.gather(settling, return_exceptions=True)
 
     async def test_voice_during_finalization_invalidates_turn(self):
         self.heard()
@@ -265,7 +323,7 @@ class LiveProtocolTests(AioHTTPTestCase):
     auth = {'Authorization': 'Bearer device'}
 
     async def get_application(self):
-        return create_app(dict(DEVICE_TOKEN='device', OPENAI_API_KEY='project', HERMES_KEY='hermes',
+        return create_app(dict(DEVICE_TOKEN='device', OPENAI_API_KEY='project', HERMES_KEY='hermes', LIVE_COMPACT_LOOKUP=False,
                                HERMES_URL='http://unused', FISH_API_KEY='fish', FISH_AGENT_ID='agent',
                                FISH_VOICE_ID='jarvis', FISH_CALLBACK_KEY='callback',
                                ATTENTION_DB=':memory:', FISH_TRIAL_DB=':memory:', VOICE_DIRECT_T3_ENABLED=True))
@@ -325,7 +383,20 @@ class LiveProtocolTests(AioHTTPTestCase):
     async def test_read_only_delegation_returns_snapshot_without_hermes_reply(self):
         await self.check_read(True)
 
-    async def check_read(self, delegated):
+    async def test_silent_native_read_reoffers_evidence_without_repeating_lookup(self):
+        await self.check_read(True, native=True)
+
+    async def test_mute_suppresses_silent_result_recovery(self):
+        await self.check_read(True, native=True, mute=True)
+
+    async def test_new_speech_and_native_audio_each_suppress_recovery(self):
+        for event in (dict(type='session.input_transcript.delta', delta='wait', end_ms=450),
+                      dict(type='session.output_audio.delta', delta=base64.b64encode(VOICE).decode())):
+            with self.subTest(event=event['type']):
+                await self.check_read(True, native=True, interrupt=event)
+
+    async def check_read(self, delegated, native=False, mute=False, interrupt=None):
+        followup = asyncio.get_running_loop().create_future()
         result = asyncio.get_running_loop().create_future()
 
         async def live(request):
@@ -352,6 +423,19 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual((ack['type'], ack['delegation_id'], ack['content']),
                                      ('session.thinking.append', expected, ''))
             result.set_result(await socket.receive_json())
+            if interrupt:
+                await socket.send_json(interrupt)
+                packet = await socket.receive()
+                followup.set_result(packet.data)
+                return socket
+            if native:
+                followup.set_result(await socket.receive_json())
+                if mute:
+                    self.retry_seen = False
+                    extra = await socket.receive()
+                    self.retry_seen = 'session.commentary.append' in str(extra.data)
+                    return socket
+
             await socket.receive()
             return socket
 
@@ -364,8 +448,11 @@ class LiveProtocolTests(AioHTTPTestCase):
                  patch.object(gpt_live, 'transcribe', return_value='What did we do in T3?'), \
                  patch('fish_trial.ask_model', return_value='{"intent":"activity"}'), \
                  patch('live_context.lookup', return_value={'title': 'Test project'}) as lookup, \
+                 patch.object(gpt_live, 'RESULT_AUDIO_TIMEOUT', .15), \
                  patch.object(gpt_live, 'hermes_reply') as hermes:
-                path = '/v1/live/stream?voice=jarvis&actions=2&timezone=America/New_York'
+                path = '/v1/live/stream?actions=2&timezone=America/New_York'
+                if not native:
+                    path += '&voice=jarvis'
                 async with self.client.ws_connect(path, headers=self.auth) as socket:
                     await socket.receive_json()
                     for i, data in enumerate((VOICE, QUIET), 1):
@@ -376,6 +463,22 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertIn('Test project', reply['content'])
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()
+                    if interrupt:
+                        await asyncio.sleep(.25)
+                        self.assertFalse(followup.done())
+                    elif native:
+                        if mute:
+                            await socket.send_json({'type': 'mute'})
+                        event = await asyncio.wait_for(followup, 1)
+                        if mute:
+                            self.assertEqual(event['type'], 'session.input_audio.mute')
+                            await asyncio.sleep(.22)
+                            self.assertFalse(self.retry_seen)
+                        else:
+                            self.assertEqual(event['type'], 'session.commentary.append')
+                            self.assertEqual(event['content'], reply['content'])
+                            self.assertIsNone(event['delegation_id'])
+                        lookup.assert_called_once()
 
     async def test_undelegated_jarvis_guess_requires_final_audio(self):
         await self.check_read(False)

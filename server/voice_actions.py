@@ -51,6 +51,14 @@ Inherit place, time and topic from context if the owner changes only one. Includ
 Route out-of-range weather requests to weather so it can explain coverage. Use current location when the
 owner asks about local conditions during an outing. Ask if the requested place cannot be grounded."""
 
+LOOKUP_WEATHER = """For current or forecast weather use only this form:
+{"intent":"weather","places":[null],"question":"full resolved question"}.
+Use one or two entries in places, null for current location or a geocodable place string.
+Resolve location and time from context. Carry all requested details into the question.
+For a single location requiring ONLY a standard forecast, rain or jacket summary, optionally
+include "summary":{"period":"now","question":"forecast"}. Period must be now, today, tonight,
+tomorrow or weekend. Summary question must be forecast, rain or jacket. Otherwise omit summary."""
+
 LIGHT_WRITE_SCOPE = """For a lighting write, first emit "requested_action" as the operation explicitly
 authorized by the owner, before emitting the plan's "action" and "entities". The two operations must
 agree. A request that narrows the fixtures to illuminate authorizes turning on the included fixtures
@@ -190,7 +198,7 @@ def phone_capabilities(*, lights):
     yield Capability('reminder', Handler.PHONE, Effect.COMMIT, 'Apple Reminders', REMINDER_PROMPT, receipt_seconds=10)
     yield Capability('reminder_unsupported', Handler.PHONE, Effect.REPLY, receipt_seconds=10)
     yield Capability('weather', Handler.PHONE, Effect.READ, 'weather and forecasts', WEATHER_PROMPT,
-                     receipt_seconds=25)
+                     receipt_seconds=25, compact_routing=LOOKUP_WEATHER)
     if lights:
         yield Capability('lights', Handler.PHONE, Effect.CHANGE, 'home lights',
                          LIGHTS_INTENT_PROMPT + '\n' + LIGHT_WRITE_SCOPE, receipt_seconds=10)

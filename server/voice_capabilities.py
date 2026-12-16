@@ -28,6 +28,11 @@ class Capability:
     description: str = ''
     routing: str = ''
     receipt_seconds: int = 0
+    compact_routing: str = ''
+
+    @property
+    def lookup(self):
+        return self.effect is Effect.READ and self.handler in (Handler.SEARCH, Handler.PHONE)
 
     @property
     def read_only(self):
@@ -60,7 +65,10 @@ class Catalog:
 
     def reusable_lookup(self, verdict):
         op = self.resolve(verdict)
-        return bool(op and op.effect is Effect.READ and op.handler in (Handler.SEARCH, Handler.PHONE))
+        return bool(op and op.lookup)
+
+    def lookup_prompt(self):
+        return '\n\n'.join(op.compact_routing for op in self._operations.values() if op.lookup and op.compact_routing)
 
     def descriptions(self):
         return ', '.join(op.description for op in self._operations.values() if op.description)

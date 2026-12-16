@@ -1,0 +1,70 @@
+"""Opt-in billable lookup evaluation. Synthetic turns only, no tool execution."""
+import asyncio
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import statistics
+import time
+
+from aiohttp import ClientSession
+
+from fish_trial import FishTrial
+from live_actions import LiveActions
+
+
+def cases(now):
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    interval = dict(since=yesterday, through=yesterday, group_by='count')
+    for prior in ('How many of my threads are running?', 'Show only failed T3 runs.',
+                  'Which coding sessions in the Atlas project are active?'):
+        yield prior, 'I found two.', 'How many T3 threads were updated yesterday?', 'activity', interval
+    yield '', '', 'Break down my coding sessions by project.', 'activity', {'group_by': 'project'}
+    yield '', '', 'Show the last three T3 threads.', 'activity', {'limit': 3}
+    yield 'Capital of Austria?', 'Vienna.', 'Will it rain there tonight?', 'weather', 'Vienna'
+    yield 'Pick a city in Japan.', 'Osaka.', 'How windy is it there?', 'weather', 'Osaka'
+    for text in ('Take me to the nearest gas station.', 'Tell me my favorite band.',
+                 'Set a reminder to check the forecast.', 'Where did I park?',
+                 'Do I have meetings today?', 'Who just emailed me?', 'Turn on the lamp.',
+                 'How do clouds form?', 'What happened to my grocery order?',
+                 'Get the weather and send it to someone.', 'Cancel the current route.'):
+        yield '', '', text, 'none', None
+
+
+async def main():
+    config = json.loads((Path.home() / '.config/hermes-voice/service.json').read_text())
+    trial = FishTrial(dict(OPENAI_API_KEY=config['OPENAI_API_KEY'], FISH_TRIAL_DB=':memory:',
+                           VOICE_DIRECT_T3_ENABLED=True))
+    actions = LiveActions(trial, 'America/New_York')
+    semaphore = asyncio.Semaphore(3)
+    try:
+        async with ClientSession() as http:
+            async def evaluate(index, first, reply, text, expected, args):
+                turns = [{'role': 'user', 'content': first}, {'role': 'assistant', 'content': reply}] if first else []
+                turns.append({'role': 'user', 'content': text})
+                async with semaphore:
+                    start = time.monotonic()
+                    result = await actions.predict_lookup(http, turns, strict=True)
+                    elapsed = round((time.monotonic() - start) * 1000)
+                actual = result.get('live_tool') or result.get('intent', 'none')
+                passed = actual == expected
+                if expected == 'activity':
+                    passed &= result.get('search') == args
+                elif expected == 'weather':
+                    places = result.get('places') or [result.get('place')]
+                    passed &= len(places) == 1 and args.casefold() in str(places[0]).casefold()
+                if not passed:
+                    print('Mismatch', index, text, expected, args, actual, result.get('search'))
+                return passed, elapsed
+
+            results = await asyncio.gather(*(evaluate(i, *row) for i, row in
+                                             enumerate(cases(datetime.now(actions.zone)))))
+            print('Passed', sum(ok for ok, _ in results), '/', len(results),
+                  'median ms', statistics.median(ms for _, ms in results))
+            return int(not all(ok for ok, _ in results))
+    finally:
+        actions.close()
+        trial.db.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(asyncio.run(main()))
