@@ -689,12 +689,14 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 pcm = decode_pcm(audio)
                 if capture is None and preview is None and pcm and any(pcm):
                     last_speech = time.monotonic()
+                    elapsed_ms = None
                     if last_caption is not None:
-                        log.info(
-                            '%s last_caption_to_first_pcm_ms=%d', engine,
-                            round((time.monotonic()-last_caption)*1000))
+                        elapsed_ms = round((last_speech - last_caption) * 1000)
+                        log.info('%s last_caption_to_first_pcm_ms=%d', engine, elapsed_ms)
                         last_caption = None
                     await device.send_json({'type': 'pcm_audio', 'audio': audio})
+                    if actions and elapsed_ms is not None:
+                        actions.record_first_pcm(elapsed_ms)
                     counters['native_sent'] += 1
             elif kind in ('session.input_transcript.delta', 'session.output_transcript.delta'):
                 role = 'user' if kind == 'session.input_transcript.delta' else 'assistant'

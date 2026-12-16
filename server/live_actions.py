@@ -3,6 +3,7 @@ import asyncio
 import logging
 import re
 import secrets
+import sqlite3
 import time
 from array import array
 from collections import deque
@@ -145,6 +146,19 @@ class LiveActions:
                                       "WHERE session=? AND digest=? AND state IN ('waiting','pending')",
                                       (self.sid, self.active))
             self.active = None
+
+    def record_first_pcm(self, elapsed_ms):
+        # Enrich the verified turn in place. Never reset the timing row's
+        # creation time, export a second event or attribute it to another turn.
+        if self.active is None:
+            return
+        try:
+            with self.trial.db:
+                self.trial.db.execute(
+                    "UPDATE fish_timing SET fields=json_insert(fields,'$.last_caption_to_first_pcm_ms',?) "
+                    "WHERE session=? AND digest=?", (elapsed_ms, self.sid, self.active))
+        except sqlite3.Error:
+            LOG.warning('Could not record first audio timing')
 
     def close(self):
         self.invalidate()

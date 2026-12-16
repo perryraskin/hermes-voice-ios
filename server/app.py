@@ -237,13 +237,20 @@ async def stream(request):
                 request.app['attention'].store.update(incoming,'ended')
     return ws
 
-def create_app(config=None):
+def create_app(config=None, *, persist_requests=False):
     app=web.Application(middlewares=[request_diagnostics,auth],client_max_size=256*1024); app['config']=dict(os.environ if config is None else config)
     app['gpt_live_assignment_jobs']=set()
     log=logging.getLogger('hermes.voice.requests')
-    if not log.handlers:
-        directory=Path.home()/'.config/hermes-voice';directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-        handler=RotatingFileHandler(directory/'requests.log',maxBytes=262144,backupCount=1);handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'));log.addHandler(handler);log.setLevel(logging.INFO);log.propagate=False
+    # Only the service entry points own the real rotating log. Test servers
+    # and in-process probes used to evict the phone's diagnostics.
+    if persist_requests and not any(isinstance(h, RotatingFileHandler) for h in log.handlers):
+        directory = Path.home() / '.config/hermes-voice'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handler = RotatingFileHandler(directory / 'requests.log', maxBytes=262144, backupCount=1)
+        handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+        log.propagate = False
     app['request_log']=log
     app.router.add_get('/health',health)
     app.router.add_post("/v1/startup", startup.receive)
@@ -257,4 +264,4 @@ def create_app(config=None):
     app.router.add_get('/v1/live/stream',gpt_live.stream)
     app.router.add_post('/v1/live/navigation', gpt_live.jarvis.navigation_prompt)
     return app
-if __name__=='__main__': web.run_app(create_app(),host='127.0.0.1',port=int(os.environ.get('PORT','12322')),access_log=None)
+if __name__=='__main__': web.run_app(create_app(persist_requests=True),host='127.0.0.1',port=int(os.environ.get('PORT','12322')),access_log=None)

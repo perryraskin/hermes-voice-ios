@@ -417,6 +417,11 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertEqual(update['delegation_id'], 'd' if delegated else None)
                     self.assertIn('High UV index.', update['content'])
                     self.assertEqual((await socket.receive_json(timeout=2))['audio'], audio)
+                    row = self.app['fish_trial'].db.execute(
+                        "SELECT fields FROM fish_timing WHERE digest=?", (event['id'],)).fetchone()
+                    fields = json.loads(row[0])
+                    self.assertIn('route_ms', fields)
+                    self.assertGreaterEqual(fields['last_caption_to_first_pcm_ms'], 0)
                     fish.assert_not_called()
 
     async def test_new_delegation_while_waiting_for_receipt_uses_only_new_audio(self):
