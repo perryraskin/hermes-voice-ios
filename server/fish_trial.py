@@ -180,6 +180,7 @@ class FishTrial:
         self.config=config
         self.lights = HomeLights(config)
         self.provider_http = None
+        self.recent_weather = live_context.RecentWeather() if config.get('LIVE_WEATHER_CONTINUITY') is True else None
         path=config.get('FISH_TRIAL_DB',':memory:' if config.get('ATTENTION_DB')==':memory:' else str(Path.home()/'.config/hermes-voice/fish-trial.db'))
         self.db=sqlite3.connect(path)
         if path!=':memory:':Path(path).chmod(0o600)

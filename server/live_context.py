@@ -2,14 +2,54 @@
 from collections import Counter
 from contextlib import closing
 from datetime import date, datetime
+import asyncio
 import json
 from pathlib import Path
 import sqlite3
+import time
 import unicodedata
 
 import tiktoken
 
 from voice_capabilities import Capability, Effect, Handler
+
+class RecentWeather:
+    """Single-use place hint for successive calls on one private voice profile."""
+    def __init__(self):
+        self.pending = None
+        self.expiry = None
+        self.calls = set()
+        self.owner = None
+
+    def begin(self, sid, zone):
+        previous, self.pending = self.pending, None
+        if self.expiry:
+            self.expiry.cancel()
+            self.expiry = None
+        self.owner = None if self.calls else sid
+        self.calls.add(sid)
+        if self.owner and previous and previous[0] > time.monotonic() and previous[1] == zone:
+            return previous
+        return None
+
+    def end(self, sid, zone, place):
+        self.calls.discard(sid)
+        if sid == self.owner and place and place[0] > time.monotonic():
+            self.pending = (place[0], zone, place[1])
+            self.expiry = asyncio.get_running_loop().call_later(
+                place[0] - time.monotonic(), setattr, self, 'pending', None)
+
+    @staticmethod
+    def named_place(verdict):
+        places = verdict.get('places', [verdict.get('place')])
+        if verdict.get('intent') != 'weather' or not isinstance(places, list) or len(places) != 1:
+            return None
+        name = places[0]
+        if (isinstance(name, str) and 0 < len(name) <= 80 and any(c.isalpha() for c in name)
+                and all(c.isalpha() or c in " ,.-'’" for c in name)):
+            return time.monotonic() + 300, name
+        return None
+
 
 ACTIVITY = """Only for coding thread history and coding agent status, use intent activity.
 T3 is the platform hosting all threads, never a project, term or filter.

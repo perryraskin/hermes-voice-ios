@@ -2,7 +2,7 @@ import sqlite3
 import tempfile
 from datetime import timezone
 from pathlib import Path
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 import live_context
 
@@ -101,3 +101,27 @@ class SearchTests(TestCase):
             self.assertNotIn('partial', complete)
             self.assertEqual(complete['matches'], 3)
             self.assertNotIn('§', live_context.lookup('memory', {}, {}, timezone.utc)['results'])
+
+
+class WeatherContextTests(IsolatedAsyncioTestCase):
+    async def test_scope_and_expiration(self):
+        cache = live_context.RecentWeather()
+        with patch('live_context.time.monotonic', return_value=30):
+            hint = cache.named_place(dict(intent='weather', places=['Montréal, Canada']))
+            self.assertIsNone(cache.begin('a', 'zone'))
+            cache.end('a', 'zone', hint)
+            self.assertEqual(cache.begin('b', 'zone')[2], 'Montréal, Canada')
+            self.assertIsNone(cache.begin('c', 'zone'))
+            cache.end('b', 'zone', hint)
+            cache.end('c', 'zone', hint)
+            self.assertIsNone(cache.begin('d', 'zone'))
+            cache.end('d', 'zone', hint)
+            self.assertIsNone(cache.begin('e', 'elsewhere'))
+            cache.end('e', 'elsewhere', hint)
+        with patch('live_context.time.monotonic', return_value=331):
+            self.assertIsNone(cache.begin('f', 'elsewhere'))
+
+    def test_reject_missing_precise_and_ambiguous_places(self):
+        for places in [[None], ['40.1, -75.0'], ['12 King St'], ['A', 'B'], [], ['one\ntwo']]:
+            self.assertIsNone(live_context.RecentWeather.named_place(dict(intent='weather', places=places)))
+        self.assertIsNone(live_context.RecentWeather.named_place(dict(intent='directions', place='City')))

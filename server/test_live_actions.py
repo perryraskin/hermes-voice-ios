@@ -26,6 +26,25 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.device = AsyncMock()
         self.recording = self.actions.recording
 
+    async def test_cross_call_place_requires_reference_evidence(self):
+        self.assertIsNone(self.trial.recent_weather)
+        trial = FishTrial({'FISH_TRIAL_DB': ':memory:', 'LIVE_WEATHER_CONTINUITY': True})
+        self.addCleanup(trial.db.close)
+        first = LiveActions(trial, 'UTC')
+        first.weather_place = trial.recent_weather.named_place(dict(intent='weather', place='London'))
+        first.close()
+        second = LiveActions(trial, 'UTC')
+        self.addCleanup(second.close)
+        for quote, expected in [('that city', 'London'), ('invented', None), (None, None)]:
+            with patch.object(second, 'classify_json', side_effect=[{'reference': quote}, {'intent': 'none'}]) as model:
+                await second.predict_lookup(None, [dict(role='user', content='How humid is that city?')])
+                self.assertNotIn('London', str(model.await_args_list[0]))
+                self.assertEqual(model.await_args.args[2].get('previous_weather_place'), expected)
+        second.invalidate()
+        with patch.object(second, 'classify_json', return_value={'intent': 'none'}) as model:
+            await second.predict_lookup(None, [dict(role='user', content='How humid is that city?')])
+            model.assert_awaited_once()
+
     async def test_receipt_waiters_are_scoped_and_cleaned_up(self):
         trial = self.trial
         a, b, other = [asyncio.create_task(trial.wait_for_receipt(sid, 'turn', 10))

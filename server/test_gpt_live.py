@@ -44,6 +44,25 @@ class GPTLiveTests(AioHTTPTestCase):
                            'HERMES_URL': 'http://unused', 'HERMES_KEY': 'hermes',
                            'VOICE_TASKS_ENABLED': True})
 
+    async def test_reuse_socket_without_sharing_session_state(self):
+        connections = []
+        async def observe(request):
+            connections.append(request.transport)
+            return web.Response(text=request.headers.get('Authorization', ''))
+        backend = web.Application()
+        backend.router.add_get('/', observe)
+        async with TestServer(backend) as server:
+            pool = self.app[gpt_live.LIVE_POOL]
+            for token in ('first', ''):
+                async with ClientSession(connector=pool, connector_owner=False,
+                                         headers={'Authorization': token} if token else {}) as http:
+                    self.assertFalse(list(http.cookie_jar))
+                    http.cookie_jar.update_cookies({'test': 'isolated'})
+                    async with http.get(server.make_url('/')) as response:
+                        self.assertEqual(await response.text(), token)
+                self.assertFalse(pool.closed)
+            self.assertIs(connections[0], connections[1])
+
     async def test_capability_and_route_boundaries(self):
         route = '/v1/live/stream'
         self.assertEqual((await self.client.get(route)).status, 401)

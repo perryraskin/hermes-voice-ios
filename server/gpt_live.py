@@ -14,7 +14,7 @@ import wave
 from collections import deque
 from dataclasses import dataclass
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, WSMsgType, web
+from aiohttp import TCPConnector, ClientError, ClientSession, ClientTimeout, FormData, WSMsgType, web
 
 import voice_tasks
 import jarvis
@@ -1125,6 +1125,16 @@ async def wait_until_started(upstream):
     raise ValueError('GPT Live did not start')
 
 
+LIVE_POOL = web.AppKey('live_pool', TCPConnector)
+
+
+async def live_connections(app):
+    # Keep transport sockets, never credentials, cookies or model sessions.
+    async with TCPConnector(keepalive_timeout=60) as pool:
+        app[LIVE_POOL] = pool
+        yield
+
+
 async def stream(request):
     config = request.app['config']
     if not ready(config):
@@ -1170,7 +1180,8 @@ async def stream(request):
     device = web.WebSocketResponse(max_msg_size=256 * 1024, heartbeat=20)
     await device.prepare(request)
     try:
-        async with ClientSession(timeout=ClientTimeout(total=120)) as http:
+        async with ClientSession(timeout=ClientTimeout(total=120), connector=request.app[LIVE_POOL],
+                                 connector_owner=False) as http:
             async with http.ws_connect(
                 LIVE_URL, headers={'Authorization': 'Bearer ' + config['OPENAI_API_KEY']},
                 heartbeat=20,

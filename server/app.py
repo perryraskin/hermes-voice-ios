@@ -261,6 +261,7 @@ def create_app(config=None, *, persist_requests=False):
     watch_http.install(app)
     app.router.add_post('/v1/watch/turn', watch_turn)
     app.router.add_get('/pair/{code}',pair_page); app.router.add_post('/v1/pair',pair_device); app.router.add_get('/v1/capabilities',capabilities); app.router.add_get('/v1/stream',stream)
+    app.cleanup_ctx.append(gpt_live.live_connections)
     app.router.add_get('/v1/live/stream',gpt_live.stream)
     app.router.add_post('/v1/live/navigation', gpt_live.jarvis.navigation_prompt)
     return app
