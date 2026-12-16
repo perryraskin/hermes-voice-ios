@@ -392,6 +392,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
     suppressed_at = None
     pending_ack = None
     injected = asyncio.Event()
+    playback_open = asyncio.Event()
+    held_output = deque(maxlen=256)
 
     async def deliver_analysis(identifier, result):
         # Avoid splicing a background answer into a follow-up or its reply.
@@ -694,6 +696,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
     async def receive_live():
         last_caption = None
         heard_user = False
+        playing_turn = None
         nonlocal last_speech, suppressed_at
         nonlocal last_delegated, job, job_is_assignment, owner_speaking, processing_action
         while True:
@@ -701,8 +704,43 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             if event is None:
                 return
             kind = event['type']
-            if kind == 'session.commentary.appended' and pending_ack and event.get('client_event_id') == pending_ack:
-                injected.set()
+            if pending_ack:
+                if kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
+                    held_output.append(event)
+                    continue
+                if kind == 'session.commentary.appended' and event.get('client_event_id') == pending_ack:
+                    # The provider can emit the answer BEFORE acknowledging it.
+                    # PCM lacks timestamps. Anchor it to the first new caption,
+                    # never replaying the trailing speech from the previous reply.
+                    start = event.get('start_ms')
+                    turn = actions.active
+                    version = capture_version
+                    prefix = []
+                    for packet in held_output:
+                        if packet['type'] == 'session.output_transcript.delta':
+                            # Injection is estimated. Its boundary may land at
+                            # the end of the first word rather than its start.
+                            stamp = packet.get('end_ms')
+                            if type(start) is not int or type(stamp) is not int or stamp < start:
+                                prefix.clear()
+                                continue
+                        elif not prefix:
+                            continue
+                        prefix.append(packet)
+                    injected.set()
+                    await playback_open.wait()
+                    if not muted and version == capture_version and turn == actions.active:
+                        events.replay.extend(reversed(prefix))
+                        log.info('live recovered result prefix packets=%d', len(prefix))
+                    continue
+            # A native reply can echo back as a late input caption, even with
+            # a completely quiet microphone. Never turn it into a fresh lookup.
+            quiet_reply = (actions and not speech and actions.active and playing_turn == actions.active
+                           and actions.operation and actions.operation.handler is Handler.SEARCH
+                           and not actions.recording.voiced and not actions.recording.invalid
+                           and not owner_speaking and time.monotonic() - last_speech < .65)
+            if quiet_reply and kind == 'session.input_transcript.delta':
+                log.info('live ignored unvoiced caption during lookup reply')
                 continue
             if actions and not heard_user and kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
                 # Startup preference context is silent, never a request to speak.
@@ -751,6 +789,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         last_caption = None
                     turn = actions.active if actions else None
                     await device.send_json({'type': 'pcm_audio', 'audio': audio})
+                    playing_turn = turn
                     if turn and turn == actions.active and elapsed_ms is not None:
                         actions.record_first_pcm(elapsed_ms, last_speech)
                     counters['native_sent'] += 1
@@ -832,7 +871,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 # A second delegation can arrive with a new ID while the same
                 # recording is being finalized. The active route already sees
                 # corrections through turn_revision. Never prompt over its result.
-                if actions and (processing_action or (not transcript and cutoff <= previous)):
+                if actions and (processing_action or quiet_reply or (not transcript and cutoff <= previous)):
                     log.info('live coalesced delegation processing=%s', processing_action)
                     continue
                 if actions and owner_speaking:
@@ -912,16 +951,20 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             # Acknowledgment says nothing about eventual audio delivery.
             pending_ack = str(uuid.uuid4())
             injected.clear()
+            held_output.clear()
+            playback_open.clear()
             try:
                 await send_update(identifier, content, pending_ack)
                 try:
-                    await asyncio.wait_for(injected.wait(), .8)
+                    await asyncio.wait_for(injected.wait(), 2.5)
                 except asyncio.TimeoutError:
                     log.info('live result injection timeout')
                 else:
                     log.info('live result injection_ms=%d', round((time.monotonic()-actions.result_sent)*1000))
             finally:
                 pending_ack = None
+                held_output.clear()
+                playback_open.set()
                 suppressed_at = None
         else:
             await send_update(identifier, content)
@@ -1070,11 +1113,15 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 next_turn = (actions.sealed_revision is not None and not muted
                              and version == capture_version
                              and actions.recording.turn_revision != actions.sealed_revision)
+                # A sealed verdict already reset the mic. Audio arriving during
+                # delivery can precede the next caption and must survive cleanup.
+                sealed = actions.sealed_revision is not None
                 actions.sealed_revision = None
                 owner_speaking = next_turn
                 if not next_turn:
                     await actions.discard_read(reset=True)
-                    actions.recording.reset()
+                    if not sealed:
+                        actions.recording.reset()
                 if speech:
                     speech.allowed.set()
         elif speech:

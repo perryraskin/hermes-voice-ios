@@ -783,7 +783,10 @@ class LiveProtocolTests(AioHTTPTestCase):
         self.app['config']['LIVE_STOP_OVERLAP'] = False
         await self.check_read(True, native=True, overlap=True)
 
-    async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False):
+    async def test_delayed_injection_preserves_new_words_and_rejects_echo(self):
+        await self.check_read(True, native=True, overlap=True, prefix=True)
+
+    async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False, prefix=False):
         followup = asyncio.get_running_loop().create_future()
         result = asyncio.get_running_loop().create_future()
 
@@ -830,8 +833,22 @@ class LiveProtocolTests(AioHTTPTestCase):
                 await asyncio.sleep(.03)
                 await socket.send_json(dict(type='session.output_audio.delta',
                                             delta=base64.b64encode(VOICE).decode()))
-                await socket.send_json(dict(type='session.commentary.appended',
+                if prefix:
+                    for stamp, word, pcm in [(200, 'stale', QUIET), (600, 'Studio', VOICE)]:
+                        await socket.send_json(dict(type='session.output_transcript.delta',
+                                                    start_ms=stamp, end_ms=stamp+200, delta=word))
+                        await socket.send_json(dict(type='session.output_audio.delta',
+                                                    delta=base64.b64encode(pcm).decode()))
+                    await asyncio.sleep(.85)
+                await socket.send_json(dict(type='session.commentary.appended', start_ms=800,
                                             client_event_id=result.result()['event_id']))
+                if prefix:
+                    await socket.send_json(dict(type='session.input_transcript.delta',
+                                                delta='fragment', end_ms=1200))
+                    await socket.send_json(dict(type='session.output_transcript.delta',
+                                                delta=' continues', start_ms=1200, end_ms=1400))
+                    await socket.receive()
+                    return socket
             if interrupt:
                 await socket.send_json(interrupt)
                 packet = await socket.receive()
@@ -872,7 +889,17 @@ class LiveProtocolTests(AioHTTPTestCase):
                     self.assertIn('Test project', reply['content'])
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()
-                    if interrupt:
+                    if prefix:
+                        packets = []
+                        while len(packets) < 3:
+                            packet = await socket.receive_json(timeout=2)
+                            if packet['type'] in ('live_user_caption', 'interrupted') and not packets:
+                                continue
+                            packets.append(packet)
+                        self.assertEqual([p.get('text') for p in packets], ['Studio', None, ' continues'])
+                        self.assertEqual(base64.b64decode(packets[1]['audio']), VOICE)
+                        lookup.assert_called_once()
+                    elif interrupt:
                         await asyncio.sleep(.25)
                         self.assertFalse(followup.done())
                     elif native:

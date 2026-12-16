@@ -42,11 +42,21 @@ class SearchTests(TestCase):
         result = self.search()
         import tiktoken
         message = live_context.commentary(result)
-        self.assertIn('"truncated":true', message)
+        self.assertIn('"more_results_available":true', message)
         self.assertLessEqual(len(tiktoken.get_encoding('o200k_base').encode_ordinary(message)), 500)
         self.assertEqual(self.search(group_by='project')['results'], [{'project': 'Mosaic', 'count': 24}])
         self.assertNotIn('results', self.search(group_by='count'))
         self.assertEqual(result['matches'], 24)
+
+    def test_activity_evidence_distinguishes_order_from_list_size(self):
+        for oldest, title in [(False, 'Illustration 24'), (True, 'Illustration 1')]:
+            text = live_context.search_commentary('activity', self.config,
+                                                  dict(oldest_first=oldest), timezone.utc)
+            self.assertIn(title, text)
+            self.assertIn('oldest update first' if oldest else 'latest update first', text)
+            self.assertIn('more_results_available', text)
+            self.assertNotIn('truncated', text)
+            self.assertTrue(live_context.fits_commentary(text))
 
     def test_count_scope_and_status_totals_follow_the_index(self):
         with self.subTest('all states'):
