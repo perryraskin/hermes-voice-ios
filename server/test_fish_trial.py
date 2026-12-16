@@ -8,6 +8,7 @@ from aiohttp.test_utils import AioHTTPTestCase,TestServer
 from fish_events import FishSpeech
 from fish_trial import FishTrial, HOLDING_LINES, NAVIGATION_INTENT, NAVIGATION_UNDELIVERED, NAVIGATION_MATCH, navigation_intent, navigation_match
 import voice_tasks
+import quick_voice
 import voice_actions
 class FishCallbackTests(AioHTTPTestCase):
     async def get_application(self):
@@ -31,6 +32,10 @@ class FishCallbackTests(AioHTTPTestCase):
                         reply = await reply
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': reply}}]})
+                if question.startswith(quick_voice.DRAFT):
+                    self.cloud_history = json.loads(question.rsplit('\n\n', 1)[-1])
+                    return web.json_response({'choices': [{'finish_reason': 'stop',
+                        'message': {'content': self.cloud_answer}}]})
                 if question.startswith(voice_actions.RECOVERY_PROMPT):
                     return web.json_response({'choices': [{'finish_reason': 'stop',
                         'message': {'content': 'Hello from the read-only fallback.'}}]})
@@ -94,6 +99,96 @@ class FishCallbackTests(AioHTTPTestCase):
     async def said(self, response):
         line = (await response.text()).splitlines()[0]
         return json.loads(line.removeprefix('data: '))['choices'][0]['delta']['content']
+
+    def quick_mode(self):
+        self.bridge.config.update(VOICE_TASKS_ENABLED=True)
+        self.bridge.db.execute("UPDATE fish_sessions SET native_id='fish-voice-test', final_only=1, navigation_version=2, timezone='UTC'")
+        self.bridge.db.execute("INSERT INTO fish_speed VALUES('registered',1)")
+        self.bridge.db.commit()
+        self.reply_safe = True
+
+    async def test_slow_transcript_races_only_reads_and_cleans_up(self):
+        cancelled = asyncio.Event()
+        async def fetch(session):
+            if self.bridge.provider_speech.await_count == 1:
+                try:
+                    await asyncio.sleep(10)
+                finally:
+                    cancelled.set()
+            return self.current_speech
+        self.current_speech = self.speech_for(self.body())
+        self.bridge.provider_speech.side_effect = fetch
+        result, hedged = await self.bridge.quick_speech('fish-session', delay=.01)
+        self.assertIs(result, self.current_speech)
+        self.assertTrue(hedged and cancelled.is_set())
+        self.assertEqual(self.bridge.provider_speech.await_count, 2)
+        self.assertEqual(self.executions, 0)
+
+    async def test_fast_missing_transcript_is_not_retried(self):
+        self.current_speech = None
+        self.assertEqual(await self.bridge.quick_speech('fish-session'), (None, False))
+        self.bridge.provider_speech.assert_awaited_once()
+
+    async def test_quick_turn_still_routes_and_replays_once(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', AsyncMock(return_value='Good afternoon!')) as draft:
+            self.assertEqual(await self.said(await self.send()), 'Good afternoon!')
+            self.assertEqual(await self.said(await self.send()), 'Good afternoon!')
+            draft.assert_awaited_once()
+        self.assertEqual(len(self.intent_questions), 1)
+        self.assertEqual(self.executions, 0)
+        fields = json.loads(self.bridge.db.execute('SELECT fields FROM fish_timing').fetchone()[0])
+        self.assertEqual(fields['path'], 'quick')
+        self.assertNotIn('Hello', str(fields))
+        with patch('quick_voice.draft', AsyncMock(return_value=None)):
+            body = self.body()
+            body['messages'] += [{'role':'assistant','content':'Good afternoon!'}, {'role':'user','content':'What did you just say?'}]
+            self.assertEqual(await self.said(await self.send(body)), 'Hello from Hermes.')
+            self.assertEqual(self.native_body['messages'][-2]['content'], 'Good afternoon!')
+
+    async def test_quick_draft_cannot_override_router(self):
+        self.quick_mode()
+        self.intent_reply = lambda _: '{"intent":"clarify","question":"Which place?"}'
+        with patch('quick_voice.draft', AsyncMock(return_value='Done!')):
+            self.assertEqual(await self.said(await self.send()), 'Which place?')
+        self.assertEqual(self.executions, 0)
+
+    async def test_quick_draft_does_not_delay_full_reply(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', lambda *_: asyncio.sleep(10)):
+            response = await asyncio.wait_for(self.send(), 1)
+            self.assertEqual(await self.said(response), 'Hello from Hermes.')
+        self.assertEqual(self.executions, 1)
+
+    async def test_quick_disabled_or_missing_proof_never_drafts(self):
+        self.quick_mode()
+        with patch('quick_voice.draft', AsyncMock()) as draft:
+            self.bridge.provider_speech.side_effect = None
+            self.bridge.provider_speech.return_value = None
+            self.assertIn('verify', await self.said(await self.send()))
+            self.bridge.provider_speech.side_effect = lambda _: self.current_speech
+            self.bridge.db.execute('UPDATE fish_speed SET enabled=0')
+            self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
+            draft.assert_not_awaited()
+
+    async def test_quick_uses_tool_blocked_cloud_and_independent_review(self):
+        self.quick_mode()
+        self.cloud_answer = 'Good afternoon!'
+        self.assertEqual(await self.said(await self.send()), self.cloud_answer)
+        self.assertEqual(self.cloud_history[-1], self.body()['messages'][-1])
+        self.assertEqual(self.executions, 0)
+        fields = json.loads(self.bridge.db.execute('SELECT fields FROM fish_timing').fetchone()[0])
+        self.assertEqual(fields['pipeline'], 'cloud')
+        self.assertEqual(fields['draft'], 'approved')
+
+    async def test_quick_rejected_review_falls_back(self):
+        self.quick_mode()
+        self.cloud_answer = 'I sent it.'
+        with patch('voice_tasks.screen_reply', AsyncMock(
+                side_effect=[voice_tasks.REPLY_FALLBACK, 'Hello from Hermes.'])) as review:
+            self.assertEqual(await self.said(await self.send()), 'Hello from Hermes.')
+            self.assertEqual(review.await_count, 2)
+        self.assertEqual(self.executions, 1)
 
     async def test_navigation_is_read_from_meaning_not_a_fixed_phrase(self):
         self.opt_in()
@@ -818,7 +913,8 @@ class IncomingFishTests(AioHTTPTestCase):
         self.sid=self.payload['llm_extra_body']['bridge_session']
         self.native=self.app['fish_trial'].db.execute('SELECT native_id FROM fish_sessions WHERE id=?',(self.sid,)).fetchone()[0]
     async def test_selected_voice_preserves_incoming_greeting(self):
-        await self.make_call(voice_id='a' * 32)
+        await self.make_call(voice_id='a' * 32, quick_voice='1')
+        self.assertNotIn('asr', self.payload['overrides'])
         self.assertEqual(self.payload['overrides']['voice_id'], 'a' * 32)
         self.assertIn('Approve the preview?', self.payload['overrides']['first_message'])
 
@@ -828,13 +924,24 @@ class IncomingFishTests(AioHTTPTestCase):
             status=201
             async def __aenter__(self):return self
             async def __aexit__(self,*args):pass
-            async def json(self):return {'session_id':'fish-plain','transport':'livekit','livekit_url':'wss://test.invalid','token':'test'}
+            async def json(self):return {'session_id':'fish-plain'+str(len(payloads)),'transport':'livekit','livekit_url':'wss://test.invalid','token':'test'}
+        payloads = []
         class HTTP:
             async def __aenter__(self):return self
             async def __aexit__(self,*args):pass
-            def post(self,*args,**kwargs):return Response()
+            def post(self,*args,**kwargs):
+                payloads.append(kwargs['json'])
+                return Response()
         with patch('fish_trial.ClientSession',return_value=HTTP()):
             response=await self.client.post('/v1/fish/sessions',headers={'Authorization':'Bearer owner-test'},json={'navigation_version':'1'})
+            for enabled in ('0', '1'):
+                self.app['fish_trial'].created.clear()
+                session = await self.client.post('/v1/fish/sessions', headers={'Authorization':'Bearer owner-test'},
+                    json=dict(quick_voice=enabled, contextual_actions='2', timezone='UTC', voice_id='a'*32))
+                self.assertEqual(session.status, 200)
+        self.assertNotIn('overrides', payloads[0])
+        self.assertEqual(payloads[1]['overrides'], {'voice_id':'a'*32})
+        self.assertEqual(payloads[2]['overrides'], {'voice_id':'a'*32, 'asr':{'model':'fish_audio:transcribe-stream-2'}})
         result=await response.json()
         self.assertEqual((result['navigation_version'],result['navigation_candidates']),(1,50))
 

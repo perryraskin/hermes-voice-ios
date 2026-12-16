@@ -336,13 +336,14 @@ enum NavigationFailure: Error { case permission, location }
 
 /// Owns navigation-only speech. The transport's synchronous engine barrier stops
 /// capture before AVSpeechSynthesizer can play outside LiveKit's echo canceller.
-@MainActor final class NavigationSpeech: NSObject, AVSpeechSynthesizerDelegate {
+@MainActor final class NavigationSpeech: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    private var player: AVAudioPlayer?
     private let synthesizer = AVSpeechSynthesizer()
     private var completion: CheckedContinuation<Void, Never>?
     private var utterance: AVSpeechUtterance?
     private var standalone = false
     override init() { super.init(); synthesizer.delegate = self }
-    func speak(_ text: String, standalone: Bool) async {
+    func speak(_ text: String, standalone: Bool, audio: Data? = nil) async {
         stop()
         self.standalone = standalone
         do {
@@ -355,16 +356,30 @@ enum NavigationFailure: Error { case permission, location }
         } catch { self.standalone = false; return }
         await withCheckedContinuation { continuation in
             completion = continuation
+            if let audio, let spoken = try? AVAudioPlayer(data: audio) {
+                player = spoken
+                spoken.delegate = self
+                if spoken.play() { return }
+                player = nil
+            }
             let speech = AVSpeechUtterance(string: text)
             utterance = speech
             synthesizer.speak(speech)
         }
     }
     func stop() {
+        player?.stop()
         synthesizer.stopSpeaking(at: .immediate)
         complete()
     }
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in if self.player === player { self.complete() } }
+    }
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in if self.player === player { self.complete() } }
+    }
     private func complete() {
+        player = nil
         utterance = nil
         if standalone {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)

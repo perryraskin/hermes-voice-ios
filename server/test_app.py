@@ -59,3 +59,27 @@ class ProviderCapabilitiesTests(AioHTTPTestCase):
         response=await self.client.get('/v1/capabilities',headers={'Authorization':'Bearer test'})
         value=await response.json()
         self.assertFalse(value['ready']);self.assertEqual(value['voice_providers'],[])
+
+
+class RequestLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_service_opens_the_persistent_request_log(self):
+        import logging
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logger = logging.Logger('test.voice.requests')
+            config = {'ATTENTION_DB': ':memory:', 'FISH_TRIAL_DB': ':memory:', 'DEVICE_TOKEN': 'test'}
+            with patch('app.Path.home', return_value=root), patch('app.logging.getLogger', return_value=logger):
+                create_app(config)
+                log = root / '.config/hermes-voice/requests.log'
+                self.assertFalse(log.exists())
+                try:
+                    create_app(config, persist_requests=True)
+                    logger.info('service request')
+                    self.assertIn('service request', log.read_text())
+                finally:
+                    for handler in logger.handlers:
+                        handler.close()

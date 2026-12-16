@@ -3,7 +3,8 @@ from datetime import datetime, timezone as utc_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import json
 
-from voice_lights import validate_plan
+from voice_capabilities import Capability, Effect, Handler
+from voice_lights import validate_plan, LIGHTS_INTENT_PROMPT
 from voice_weather import parse_weather_intent
 
 
@@ -49,6 +50,53 @@ Use null for current location or a Maps-queryable place with known qualifiers. U
 Inherit place, time and topic from context if the owner changes only one. Include sunrise and sunset.
 Route out-of-range weather requests to weather so it can explain coverage. Use current location when the
 owner asks about local conditions during an outing. Ask if the requested place cannot be grounded."""
+
+LOOKUP_WEATHER = """Only for requests for real observations or forecasts, including detailed weather data and units, use
+{"intent":"weather","places":[null],"question":"full resolved question","metrics":["requested output"],"direct":boolean,"units":null,"time_detail":null,"period":"time scope"}.
+Use one or two entries in places, null for current location or a geocodable place string.
+Scientific explanations or general knowledge require intent none.
+Resolve location and time from context. Carry all requested details into the question.
+Set time_detail to null for whole supported periods including tonight. Extract narrower times into time_detail.
+Then classify the time scope as now, today, tonight, tomorrow, weekend or custom.
+Use custom for a specific hour, part of a day other than tonight, multiple periods or any other scope.
+Identify the requested answer type before selecting metrics. For the onset, end or duration
+of precipitation use precipitation_timing and direct false. Probability cannot answer timing.
+List only requested metrics, not supporting factors. If the decision is whether outerwear is
+needed, the requested output is advice: metrics ["jacket"], direct false. Temperature, rain
+and wind are inputs to that decision. Only list them if independently requested.
+For rain likelihood or a yes/no rain forecast, use rain_probability, never conditions. Use conditions for general forecast,
+temperature for actual temperature, high, low, and descriptive names for other metrics.
+Use sunrise, sunset, humidity, cloud_cover, wind_speed, visibility, uv_index, feels_like,
+dew_point for those measurements. Set direct true for observations, event times and forecasts including rain likelihood.
+Use false for comparisons, advice, thresholds, durations, calculations or analysis.
+Only set units for explicitly spoken unit preferences. Never infer units. Never drop details."""
+
+
+def compact_weather(value):
+    """Map requested data to the complete outputs supported by VoiceForecast.spoken."""
+    request = {key: value.get(key) for key in ('intent', 'places', 'question')}
+    period, metrics = value.get('period'), value.get('metrics')
+    if not isinstance(metrics, list) or not metrics or not all(isinstance(m, str) for m in metrics):
+        return request
+    forecast = {
+        'now': {'conditions', 'temperature'},
+        'tonight': {'conditions', 'low'},
+        'today': {'conditions', 'high', 'low'},
+        'tomorrow': {'conditions', 'high', 'low'},
+        'weekend': {'conditions', 'high', 'low'},
+    }
+    if (value.get("time_detail", True) is not None or value.get("units", True) is not None
+            or not isinstance(period, str) or period not in forecast):
+        return request
+    outputs = {'forecast': forecast[period], 'jacket': {'jacket'}}
+    if period != 'now' and value.get('direct') is True:
+        outputs['rain'] = {'rain_probability'}
+    for question, available in outputs.items():
+        if set(metrics) <= available:
+            request['summary'] = {'period': period, 'question': question}
+            break
+    return request
+
 
 LIGHT_WRITE_SCOPE = """For a lighting write, first emit "requested_action" as the operation explicitly
 authorized by the owner, before emitting the plan's "action" and "entities". The two operations must
@@ -175,3 +223,21 @@ def action_question(context, *, reminder, weather, lights, lights_prompt, handof
     if handoffs:
         prompts.append(handoffs)
     return '\n\n'.join(prompts) + '\n\n' + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+
+
+def phone_capabilities(*, lights):
+    # The Live iPhone protocol always offers Maps, Reminders and Weather.
+    # Device permission and result receipts remain authoritative.
+    yield Capability('none', Handler.REPLY, Effect.REPLY, routing=ROUTE_PROMPT)
+    yield Capability('clarify', Handler.REPLY, Effect.REPLY)
+    yield Capability('unavailable', Handler.REPLY, Effect.REPLY)
+    yield Capability('directions', Handler.PHONE, Effect.CHANGE, 'driving directions and destination choices')
+    yield Capability('choice', Handler.PHONE, Effect.CHANGE)
+    yield Capability('cancel', Handler.PHONE, Effect.CHANGE)
+    yield Capability('reminder', Handler.PHONE, Effect.COMMIT, 'Apple Reminders', REMINDER_PROMPT, receipt_seconds=10)
+    yield Capability('reminder_unsupported', Handler.PHONE, Effect.REPLY, receipt_seconds=10)
+    yield Capability('weather', Handler.PHONE, Effect.READ, 'weather and forecasts', WEATHER_PROMPT,
+                     receipt_seconds=25, compact_routing=LOOKUP_WEATHER)
+    if lights:
+        yield Capability('lights', Handler.PHONE, Effect.CHANGE, 'home lights',
+                         LIGHTS_INTENT_PROMPT + '\n' + LIGHT_WRITE_SCOPE, receipt_seconds=10)

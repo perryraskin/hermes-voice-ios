@@ -38,7 +38,7 @@ struct HomeView: View {
                     }.padding(.top,14).frame(maxWidth:.infinity)
                     Spacer(minLength:35)
                     if session.taskCaptureAvailable {
-                        GPTTaskControls(capture: session.gptTask, muted: session.muted, begin: session.beginGPTTask)
+                        GPTTaskControls(capture: session.gptTask, muted: session.muted)
                             .padding(.top,16)
                     }
                     transcriptPreview.padding(.top,20)
@@ -157,6 +157,7 @@ struct TranscriptView: View {
     }
 }
 struct SettingsView: View {
+    @AppStorage("quickFishReplies") private var quickReplies = true
     @AppStorage("speakingPortrait") private var portrait = true
     @AppStorage(FishVoice.nameKey) private var fishVoiceName = ""
     @AppStorage(VoiceProvider.preferenceKey) private var voiceProvider=VoiceProvider.preferred.rawValue
@@ -168,14 +169,26 @@ struct SettingsView: View {
         } footer: {
             Text("Estimates mouth shapes from English speech on this iPhone. Turn off or use Reduce Motion for the waveform.")
         }
+        Section {
+            Toggle("Quick replies", isOn: $quickReplies).disabled(session.active)
+        } footer: {
+            Text("For Fish Audio conversations, Hermes can prepare short cloud replies while checking for actions. Applies to the next conversation.")
+        }
         Section("Private connection") { if !session.error.isEmpty { Text(session.error).font(.footnote).foregroundStyle(.orange) }; TextField("https://your-host.tailnet.ts.net:port",text:$session.host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityLabel("Private host URL"); SecureField("Device credential",text:$session.token).accessibilityLabel("Device credential"); Button("Test connection") { session.save(); Task { await session.testConnection() } }; Label(session.connected ? "Connected to Hermes Voice":"Not connected",systemImage:session.connected ? "checkmark.circle":"network") }
         Section { NavigationLink("Calls & attention") { AttentionSettingsView() } }
-        Section("Voice") { Text("Spoken directions are available with Fish Audio. GPT Live does not open Maps.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.gptLive.rawValue {
-            Text("Meridian is used for conversations you start. Incoming calls use the existing voice engines.").font(.footnote).foregroundStyle(.secondary)
+        Section("Voice") { Text("GPT Live voices and Fish Audio support Maps, weather, reminders and lights.").font(.footnote).foregroundStyle(.secondary); Picker("Voice engine",selection:$voiceProvider) { ForEach(VoiceProvider.allCases) { provider in Text(provider.name).tag(provider.rawValue) } }.disabled(session.active); if voiceProvider == VoiceProvider.alder.rawValue {
+            Text("Alder is an AI-generated British voice. OpenAI streams the conversation. Hermes handles personal requests and complex questions.").font(.footnote).foregroundStyle(.secondary)
+        } else if voiceProvider == VoiceProvider.gptLive.rawValue {
+            Text("Meridian streams voice directly from OpenAI for conversations you start. Incoming calls use the existing voice engines.").font(.footnote).foregroundStyle(.secondary)
+        } else if voiceProvider == VoiceProvider.jarvis.rawValue {
+            Text("Ask for directions, weather, reminders or lights as you talk. OpenAI hears your audio and verifies spoken requests. Fish Audio voices the replies.")
+                .font(.footnote).foregroundStyle(.secondary)
         }; if voiceProvider == VoiceProvider.fish.rawValue {
             NavigationLink { FishVoicePicker() } label: {
                 LabeledContent("Fish Audio voice", value: fishVoiceName.isEmpty ? "Agent default" : fishVoiceName)
             }.disabled(session.active)
+        }
+        if VoiceProvider(rawValue: voiceProvider)?.supportsSpokenNavigation == true {
             WeatherLocationPermission()
             ReminderPermission()
             WeatherAttributionLink()
@@ -368,7 +381,6 @@ private struct FishVoicePicker: View {
 private struct GPTTaskControls: View {
     @ObservedObject var capture: GPTTaskCapture
     let muted: Bool
-    let begin: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -387,11 +399,7 @@ private struct GPTTaskControls: View {
             } else {
                 switch capture.phase {
                 case .idle:
-                    Button("Record task", systemImage: "mic", action: begin)
-                        .buttonStyle(.bordered)
-                        .disabled(muted)
-                    Text("You can also say “Start task recording.”")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    EmptyView()
                 case .recording:
                     HStack {
                         Button("Discard", role: .cancel) { capture.cancel() }
@@ -399,8 +407,6 @@ private struct GPTTaskControls: View {
                         if capture.canFinishManually {
                             Button("Finish recording", systemImage: "stop.circle") { capture.finishManually() }
                                 .buttonStyle(.borderedProminent)
-                        } else {
-                            Text("Say “End task recording” when finished.").font(.footnote)
                         }
                     }
                 case .starting, .preparing:

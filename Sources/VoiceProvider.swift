@@ -5,12 +5,15 @@ import Foundation
 enum VoiceProvider:String,CaseIterable,Identifiable {
     case fish="fish_live3" // Preserve the existing preference ID across upgrades.
     case elevenLabs="elevenlabs"
+    case jarvis="gpt_jarvis"
     case gptLive="gpt_live"
-    var supportsSpokenNavigation: Bool { self == .fish }
+    case alder="gpt_alder"
+    var nativeLive: Bool { self == .gptLive || self == .alder }
+    var supportsSpokenNavigation: Bool { self == .fish || self == .jarvis || nativeLive }
     var id:String { rawValue }
-    var name:String { switch self { case .fish:"Fish Audio";case .elevenLabs:"ElevenLabs";case .gptLive:"GPT Live · Meridian" } }
+    var name:String { switch self { case .fish:"Fish Audio";case .elevenLabs:"ElevenLabs";case .alder:"GPT Live · Alder";case .gptLive:"GPT Live · Meridian";case .jarvis:"GPT Live · Jarvis" } }
     static let preferenceKey="voiceProvider"
-    static let preferred:VoiceProvider = .fish
+    static let preferred:VoiceProvider = .jarvis
 
     static func available(in capabilities:[String:Any])->Set<VoiceProvider> {
         if let ids=capabilities["voice_providers"] as? [String] { return Set(ids.compactMap(Self.init(rawValue:))) }

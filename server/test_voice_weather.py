@@ -9,7 +9,45 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 from app import create_app
 from fish_events import FishSpeech
-from voice_weather import WEATHER_UNDELIVERED, parse_weather_intent
+from voice_weather import WEATHER_UNDELIVERED, parse_weather_intent, direct_fields, direct_reading
+
+
+class DirectReadingsTests(unittest.TestCase):
+    def setUp(self):
+        self.input = dict(places=['Honolulu'], period='tomorrow', metrics=['sunset'],
+                          direct=True, units=None, time_detail=None)
+        self.request = dict(direct_fields=direct_fields(self.input))
+        self.data = dict(place='Honolulu', timezone='Pacific/Honolulu',
+                         local_now='2026-12-31T23:00:00-10:00',
+                         daily_columns=['sunset', 'time'],
+                         daily=[['2027-01-02T04:05:00Z', '2027-01-01T00:00:00-10:00']])
+
+    def test_local_day_and_column_order(self):
+        self.assertIn('6:05 PM', direct_reading(self.request, [self.data]))
+
+    def test_unqualified_current_fields_and_ranges(self):
+        fields = direct_fields(self.input | dict(period='now', metrics=['humidity', 'wind_speed']))
+        request = dict(direct_fields=fields)
+        current = dict(time=self.data['local_now'], humidity_pct=50, wind_mph=12)
+        readings = [self.data | dict(current=current)]
+        result = direct_reading(request, readings)
+        self.assertIn('50 percent', result)
+        self.assertIn('12 miles per hour', result)
+        for invalid in (True, None, 110, float('nan')):
+            current['humidity_pct'] = invalid
+            self.assertIsNone(direct_reading(request, readings))
+        current.update(humidity_pct=50, time='2026-12-30T09:00:00Z')
+        self.assertIsNone(direct_reading(request, readings))
+
+    def test_custom_requests_and_missing_data_fall_back(self):
+        for change in (dict(direct=False), dict(units='UTC'), dict(time_detail='morning'),
+                       dict(places=['A', 'B']), dict(metrics=['sunset', 'temperature']),
+                       dict(period='weekend'), dict(metrics=[])):
+            self.assertIsNone(direct_fields(self.input | change))
+        for change in (dict(timezone='Not/AZone'), dict(daily=[]), dict(daily=self.data['daily'] * 2),
+                       dict(daily_columns=['time', 'time']), dict(local_now='invalid'),
+                       dict(daily=[[None, self.data['daily'][0][1]]])):
+            self.assertIsNone(direct_reading(self.request, [self.data | change]))
 
 
 class WeatherIntentTests(unittest.TestCase):

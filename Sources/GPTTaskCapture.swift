@@ -78,13 +78,13 @@ struct GPTTaskProposal: Equatable {
         speech.usesApplicationAudioSession = true
     }
 
-    func begin(voice: Bool) {
+    func beginManualCapture() {
         guard phase == .idle else { return }
-        self.voice = voice
+        self.voice = false
         status = ""
         stopPlayback?()
         phase = .starting
-        send?(["type": "task_capture.begin", "mode": voice ? "voice" : "manual"])
+        send?(["type": "task_capture.begin", "mode": "manual"])
         expire(after: 5)
     }
 
@@ -137,14 +137,14 @@ struct GPTTaskProposal: Equatable {
 
     func handle(_ event: WireEvent) {
         switch event.type {
-        case "task_capture.trigger":
-            begin(voice: true)
+        case "task_capture.draft" where phase == .idle:
+            voice = true
+            status = ""
+            stopPlayback?()
+            phase = .preparing
+            expire(after: 55)
         case "task_capture.ready" where phase == .starting:
-            if voice {
-                speak("After I finish, tell me the task and say end task recording.", phase: .recording)
-            } else {
-                startRecording(confirmation: false, delay: 0)
-            }
+            startRecording(confirmation: false, delay: 0)
         case "task_capture.final" where phase == .preparing:
             guard let id = event.id, let transcript = event.text, let task = event.task,
                   let challenge = event.challenge, challenge.count == 4 else {
@@ -187,7 +187,7 @@ struct GPTTaskProposal: Equatable {
     private func startRecording(confirmation: Bool, delay: Double) {
         phase = confirmation ? .confirming : .recording
         recording = TaskRecording(limitSeconds: confirmation ? 8 : 30,
-                                  silenceSeconds: confirmation ? 2 : voice ? 2.5 : nil,
+                                  silenceSeconds: confirmation ? 2 : nil,
                                   acceptAfter: mach_absolute_time() + AVAudioTime.hostTime(forSeconds: delay))
         expire(after: confirmation ? 8 : 30)
     }
@@ -244,8 +244,6 @@ struct GPTTaskProposal: Equatable {
             guard let self, self.spoken === utterance else { return }
             self.spoken = nil
             switch self.phase {
-            case .recording:
-                self.startRecording(confirmation: false, delay: 0.45)
             case .reading:
                 // Keep playback isolated and discard the immediate acoustic tail.
                 guard let proposal = self.proposal else { return }

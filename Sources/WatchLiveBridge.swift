@@ -66,13 +66,13 @@ final class WatchLiveBridge {
             }
             var path = "v1/stream"
             var query = [URLQueryItem(name: "audio", value: "pcm_24000")]
-            if provider == .fish {
+            if provider == .fish || provider == .jarvis {
                 path = "v1/watch/fish/stream"
                 query = []
                 if let voiceID = UserDefaults.standard.string(forKey: FishVoice.preferenceKey), !voiceID.isEmpty {
                     query.append(URLQueryItem(name: "voice_id", value: voiceID))
                 }
-            } else if provider.rawValue == "gpt_live" {
+            } else if provider.nativeLive {
                 path = "v1/live/stream"
                 let input = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
                 let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
