@@ -30,7 +30,7 @@ def lookup_wait(transcription_seconds):
 def caption_key(text):
     # Ignore sentence separators only at word boundaries. Preserve decimal
     # points, hyphens, identifiers, negations and every spoken word.
-    return re.sub(r'[.,?!]+(?=\s|$)', '', ' '.join(text.split())).casefold()
+    return re.sub(r'[.,?!;:—]+(?=\s|$)', '', ' '.join(text.split())).casefold()
 
 
 class Recording:

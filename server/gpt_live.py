@@ -848,7 +848,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
 
     recovery = None
 
-    async def deliver_result(identifier, content):
+    async def deliver_result(identifier, content, *, recover_audio=True):
         """Re-offer evidence once if native speech never starts. Never replay a tool."""
         nonlocal recovery, pending_ack, suppressed_at
         if recovery:
@@ -897,7 +897,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 suppressed_at = None
         else:
             await send_update(identifier, content)
-        if speech or not turn:
+        if speech or not turn or not recover_audio:
             return
 
         async def recover():
@@ -919,6 +919,13 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
         if not live_context.fits_commentary(content):
             content = 'Explain that the full result is too long to read. Do not infer the outcome.'
         await deliver_result(identifier, content)
+
+    async def start_analysis(identifier, reference):
+        await analysis.start(identifier, reference + [actions.history[-1]])
+        # Keep old speech out of the acknowledgment. Never repeat progress over
+        # an answer that may already be ready.
+        await deliver_result(identifier, 'Briefly acknowledge the analysis in progress. Keep listening.',
+                             recover_audio=False)
 
     async def route(identifier, context, transcript, previous, cutoff):
         nonlocal processing_action, owner_speaking, suppressed_at
@@ -974,8 +981,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     if speech:
                         await speech.interrupt()
                     if handler is Handler.ANALYZE:
-                        await analysis.start(identifier, reference + [actions.history[-1]])
-                        await send_update(identifier, 'Briefly acknowledge the analysis in progress. Keep listening.')
+                        await start_analysis(identifier, reference)
                     else:
                         await analysis.close()
                         await send_update(identifier, 'There is no longer an analysis running.')
@@ -1004,8 +1010,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         if speech:
                             speech.switching = False
                         log.info('live proposal reviewed as conversational analysis')
-                        await analysis.start(identifier, reference + [actions.history[-1]])
-                        await send_update(identifier, 'Briefly acknowledge the analysis in progress. Keep listening.')
+                        await start_analysis(identifier, reference)
                         return
                     await device.send_json({'type': 'task_capture.draft'})
                     await show_proposal(text, task, reference)

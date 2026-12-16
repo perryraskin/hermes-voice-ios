@@ -11,7 +11,7 @@ import gpt_live
 import jarvis
 from app import create_app
 from fish_trial import FishTrial
-from live_actions import LiveActions, capabilities
+from live_actions import LiveActions, capabilities, caption_key
 
 VOICE = b'\x00\x04' * 4800
 QUIET = bytes(28000)
@@ -80,6 +80,13 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.actions.search, {'group_by': 'count'})
         self.device.send_json.assert_not_awaited()
         self.assertFalse(http.post.call_args.kwargs['json']['store'])
+
+    def test_caption_boundaries_preserve_word_and_number_changes(self):
+        self.assertEqual(caption_key('First— second; third: fourth.'),
+                         caption_key('first, second third fourth'))
+        for a, b in [('1.5', '15'), ('pre-paid', 'prepaid'), ('8:45', '845'),
+                     ('8:45', '8:46'), ('A—B', 'AB'), ('try', 'do not try')]:
+            self.assertNotEqual(caption_key(a), caption_key(b))
 
     async def test_compact_analysis_requires_conversation_only(self):
         request = dict(intent='analysis', delivery='conversation', tools_required=False)
