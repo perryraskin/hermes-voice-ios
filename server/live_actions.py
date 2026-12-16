@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
+import webrtcvad
 from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
 from live_context import compact_json, host_capabilities, query
@@ -44,6 +45,30 @@ class ReadSnapshot:
     predicted_words: Optional[str] = None
 
 
+class SpeechDetector:
+    """Classify mic packets without changing the audio sent to either recognizer."""
+    FRAME = 480  # 20 ms at 24 kHz
+
+    def __init__(self):
+        self.vad = webrtcvad.Vad(2)
+        self.carry = array('h')
+
+    def speech(self, samples):
+        # WebRTC accepts 8 kHz PCM. Average triples for detection only.
+        # Feed every frame, even after a positive, to track the noise floor.
+        data = self.carry + samples
+        end = len(data) - len(data) % self.FRAME
+        self.carry = data[end:]
+        active = False
+        for start in range(0, end, self.FRAME):
+            frame = array('h', ((data[i]+data[i+1]+data[i+2]) // 3
+                                for i in range(start, start+self.FRAME, 3)))
+            if self.vad.is_speech(frame.tobytes(), 8000):
+                active = True
+        # A short packet by itself cannot establish non-speech.
+        return active or end == 0
+
+
 class Recording:
     """One continuous 24 kHz mono turn. Never trim speech to fit the buffer."""
     def __init__(self):
@@ -53,6 +78,7 @@ class Recording:
         self.reset()
 
     def reset(self):
+        self.detector = SpeechDetector()
         self.turn_revision += 1
         self.pcm = bytearray()
         self.caption = ''
@@ -60,6 +86,7 @@ class Recording:
         self.quiet_turn = None
         self.pause_caption = asyncio.Event()
         self.voiced = 0
+        self.ambient = 0
         self.invalid = False
         self.failure = None
         self.revision += 1
@@ -86,12 +113,16 @@ class Recording:
         if self.invalid:
             return
         samples = array('h', pcm)
-        if sum(x*x for x in samples) > len(samples)*220**2:
+        energy = sum(x*x for x in samples) > len(samples)*220**2
+        speech = self.detector.speech(samples)
+        if energy and speech:
             self.quiet = 0
             self.pause_caption.clear()
             self.voiced += len(pcm)
             self.revision += 1
         else:
+            if energy:
+                self.ambient += len(pcm)
             self.quiet += len(pcm)
             if self.quiet >= 26400 and self.voiced >= 4800:
                 self.quiet_turn = self.turn_revision
@@ -105,6 +136,11 @@ class Recording:
 
     async def settle_correction(self, *, stable=.35, timeout=2.0, on_pause=None):
         """Allow read preparation during a pause, but wait for stable words before routing."""
+        # A sudden change of background can leave the old noise estimate
+        # stale. Relearn it on the retry without discarding any PCM or making
+        # a previous, invalidated verdict eligible again.
+        if self.quiet < 26400:
+            self.detector = SpeechDetector()
         start = last_change = time.monotonic()
         observed = self.turn_revision
         while not self.invalid and time.monotonic() - start < timeout:
@@ -580,15 +616,17 @@ class LiveActions:
                                                    weather_enabled=True, reminder_enabled=True,
                                                    lights_enabled=self.lights, contextual=True, live_catalog=self.catalog,
                                                    shared_http=http, prediction=candidate)
-        # The microphone stays open during the network round trip. A loud
-        # frame alone cannot distinguish background noise from a correction.
-        # Only finalized, read-only requests can tolerate that ambiguity.
+        # New speech or captions invalidate writes. Ambient sound alone does
+        # not change the speech revision. Never promote a read-only endpoint.
         kind = verdict['intent']
         operation = self.catalog.resolve(verdict)
         if operation is None:
             self.invalidate()
             return "I couldn't verify that operation."
         read_only = operation.read_only
+        if recording.ambient:
+            LOG.info('live mic speech_ms=%d ambient_ms=%d quiet_ms=%d',
+                     recording.voiced // 48, recording.ambient // 48, recording.quiet // 48)
         changed = (recording.invalid or turn_revision != recording.turn_revision or
                    (not read_only and revision != recording.revision))
         if revision != recording.revision or changed:

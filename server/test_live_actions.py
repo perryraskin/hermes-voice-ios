@@ -614,6 +614,55 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.actions.live_tool, 'memory')
         self.device.send_json.assert_not_awaited()
 
+    async def test_reminder_survives_ambient_sound_but_not_corrections(self):
+        from array import array
+        import math
+        import random
+
+        # 101 ms packets exercise partial detector frames across packet boundaries.
+        rng = random.Random(18)
+        def packet(speaking):
+            samples = array('h', (rng.randrange(-600, 601) + (int(4900*math.sin(.08*n)) if speaking else 0)
+                                  for n in range(2424)))
+            self.assertGreater(sum(x*x for x in samples), len(samples)*220**2)
+            return samples.tobytes()
+
+        audio = [packet(9 <= i < 15) for i in range(25)]
+        ambient = [packet(False) for _ in range(25)]
+        correction = packet(True)
+        for mode in ('ambient', 'speech', 'caption', 'gap'):
+            with self.subTest(mode=mode):
+                r = self.recording
+                r.reset()
+                self.device.reset_mock()
+                for frame in audio:
+                    r.append(frame, r.sequence+1)
+                self.assertGreaterEqual(r.quiet, 26400)
+                self.assertGreater(r.ambient, 0)
+                async def classify(*args):
+                    for frame in ambient:
+                        r.append(frame, r.sequence+1)
+                    if mode == 'speech':
+                        r.append(correction, r.sequence+1)
+                    if mode == 'caption':
+                        r.turn_revision += 1
+                    if mode == 'gap':
+                        r.append(ambient[0], r.sequence+2)
+                    return '{"intent":"reminder","title":"Collect the books","due":null}'
+
+                final = AsyncMock(return_value='Remind me to collect the books')
+                with patch('fish_trial.ask_model', side_effect=classify), \
+                     patch.object(self.trial, 'navigation_delivery', return_value='mock delivery'):
+                    await self.actions.handle(self.device, final)
+                final.assert_awaited_once_with(b''.join(audio))
+                self.assertEqual(self.actions.superseded, mode != 'ambient')
+                if mode == 'ambient':
+                    self.device.send_json.assert_awaited_once()
+                    self.assertEqual(self.trial.offered_phone_verdict(self.actions.sid)['intent'], 'reminder')
+                else:
+                    self.device.send_json.assert_not_awaited()
+                    self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
     async def test_noise_cannot_authorize_write(self):
         self.heard()
         async def finalize(pcm):
@@ -910,7 +959,12 @@ class LiveProtocolTests(AioHTTPTestCase):
     async def test_delayed_injection_preserves_new_words_and_rejects_echo(self):
         await self.check_read(True, native=True, overlap=True, prefix=True)
 
-    async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False, prefix=False):
+    async def test_silent_no_action_reply_reoffers_without_running_tools(self):
+        await self.check_read(True, native=True, withdrawn=True)
+
+    async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False, prefix=False,
+                         withdrawn=False):
+        intent = 'none' if withdrawn else 'activity'
         followup = asyncio.get_running_loop().create_future()
         result = asyncio.get_running_loop().create_future()
 
@@ -996,7 +1050,7 @@ class LiveProtocolTests(AioHTTPTestCase):
                  patch.object(gpt_live, 'needs_verification', return_value=True), \
                  patch.object(jarvis.Speech, 'speak') as speak, \
                  patch.object(gpt_live, 'transcribe', return_value='What did we do in T3?'), \
-                 patch('fish_trial.ask_model', return_value='{"intent":"activity"}'), \
+                 patch('fish_trial.ask_model', return_value=json.dumps(dict(intent=intent))), \
                  patch('live_context.lookup', return_value={'title': 'Test project'}) as lookup, \
                  patch.object(gpt_live, 'RESULT_AUDIO_TIMEOUT', .15), \
                  patch.object(gpt_live, 'hermes_reply') as hermes:
@@ -1010,6 +1064,14 @@ class LiveProtocolTests(AioHTTPTestCase):
                     reply = await asyncio.wait_for(result, 4 if overlap else 2)
                     self.assertEqual(reply['delegation_id'], 'd' if delegated else None)
                     speak.assert_not_called()
+                    if withdrawn:
+                        self.assertIn('No action occurred', reply['content'])
+                        retry = await asyncio.wait_for(followup, 1)
+                        self.assertEqual(retry['content'], reply['content'])
+                        self.assertIsNone(retry['delegation_id'])
+                        lookup.assert_not_called()
+                        hermes.assert_not_awaited()
+                        return
                     self.assertIn('Test project', reply['content'])
                     self.assertEqual(lookup.call_args.args[0], 'activity')
                     hermes.assert_not_awaited()

@@ -1104,9 +1104,13 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         await speech.interrupt()
                     await deliver_result(identifier, data)
                 else:
-                    await send_update(identifier, 'No action occurred and no private facts were retrieved. '
-                                      'If the user requested a tool or private information, explain that it '
-                                      'could not be verified. Otherwise answer the question directly.')
+                    # An abandoned request may already have a suppressed spoken
+                    # reply. Reopen playback at the verified answer boundary.
+                    await deliver_result(identifier,
+                        'Speak aloud now. The user heard no reply. No action occurred on this turn '
+                        'and no private facts were retrieved. If the user withdrew the request, confirm '
+                        'that nothing was done. If they still requested a tool or private information, '
+                        'explain that it could not be verified. Otherwise answer directly.')
                 return
             finally:
                 processing_action = False
