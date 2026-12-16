@@ -14,10 +14,16 @@ from aiohttp import ClientError, ClientConnectionError, ClientResponseError, Cli
 
 from live_context import host_capabilities, query
 from voice_capabilities import Catalog, Handler
-from voice_actions import phone_capabilities, timezone, validate_action
+from voice_actions import compact_weather, phone_capabilities, timezone, validate_action
 
 
 LOG = logging.getLogger('hermes.voice.requests')
+
+
+def lookup_wait(transcription_seconds):
+    # Both requests start together. Allow rapid transcriptions to share more
+    # of the routing budget, without prolonging an already slow turn.
+    return min(.9, max(.15, 1.5 - transcription_seconds))
 
 
 def caption_key(text):
@@ -198,7 +204,7 @@ class LiveActions:
                 'https://api.openai.com/v1/chat/completions',
                 headers={'Authorization': 'Bearer ' + self.trial.config['OPENAI_API_KEY']},
                 timeout=ClientTimeout(total=2.5),
-                json={'model': 'gpt-4.1-mini', 'store': False, 'max_completion_tokens': 180,
+                json={'model': 'gpt-4.1-mini', 'store': False, 'temperature': 0, 'max_completion_tokens': 180,
                       'response_format': {'type': 'json_object'},
                       'messages': [{'role': 'system', 'content': prompt},
                                    {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}]},
@@ -216,6 +222,8 @@ class LiveActions:
             if op.handler is Handler.SEARCH:
                 args = query(value)
                 return dict(intent='none', live_tool=op.name, search=args)
+            if op.name == 'weather':
+                value = compact_weather(value)
             verdict = validate_action(value, context['latest_owner_turn'], now=now, weather=True)
             return dict(verdict, context=context['conversation']) if verdict['intent'] == op.name else {}
         except (ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError, AttributeError,
@@ -289,7 +297,7 @@ class LiveActions:
             if caption_key(caption) == caption_key(text):
                 # Let a matching in-flight lookup finish within its existing
                 # deadline. Bound extra delay for non-reusable operations.
-                done, _ = await asyncio.wait({prediction}, timeout=.55 if compact else 1.5)
+                done, _ = await asyncio.wait({prediction}, timeout=lookup_wait(transcribed - captured) if compact else 1.5)
                 reuse = 'timeout'
                 if done:
                     result = prediction.result()

@@ -13,7 +13,11 @@ from voice_capabilities import Capability, Effect, Handler
 ACTIVITY = """Only for software project work history and coding agent status use {"intent":"activity"}.
 This source indexes T3 coding threads only. It has no calendar, personal tasks, inbox or device state.
 Do not infer that personal planning or scheduling is about software development.
-Use group_by=count for a requested total. Terms match literal thread titles: never use generic words
+Choose the output shape first. For individual threads use {"intent":"activity","group_by":null}
+and a limit if a list size was specified. For totals use "group_by":"count" without a limit.
+For an explicit breakdown choose "group_by" of project, status or date.
+A date filter alone never requests a breakdown.
+Terms match literal thread titles: never use generic words
 for the resource type or platform name. Only use terms for explicitly requested title subject matter.
 Do not include terms when asking for the most recent items without a subject.
 Interpret a self-contained question independently. Start each query with no filters.
@@ -24,8 +28,7 @@ Include optional filters only when requested. Resolve dates from local_clock and
 Use since and through as inclusive YYYY-MM-DD dates of last update, project as a project
 name fragment, status as the latest run state, terms as a list of alternative keywords
 for titles, and limit only for a user-requested number of results. Set oldest_first true
-for chronological order. For aggregate questions use group_by with one of project, status,
-date or count. For lists of individual tasks omit group_by. Omit terms for broad summaries. Never use the question as a keyword."""
+for chronological order. Omit terms for broad summaries. Never use the question as a keyword."""
 MEMORY = """Only to retrieve an existing personal fact or preference from saved notes use {"intent":"memory"}.
 This is a read-only source. Never use it to save information, create a task or request a notification.
 Include "terms" as a JSON array of distinctive single subject keywords for relevant facts. Resolve follow-ups from the conversation."""
@@ -62,6 +65,8 @@ def query(value):
         raise ValueError('Unknown search field')
     if args.get('group_by') not in (None, 'project', 'status', 'date', 'count'):
         raise ValueError('Invalid grouping')
+    if args.get('group_by') == 'count' and 'limit' in args:
+        raise ValueError('A total cannot limit the list of records')
     for key in ('since', 'through'):
         if key in args:
             args[key] = date.fromisoformat(args[key]).isoformat()

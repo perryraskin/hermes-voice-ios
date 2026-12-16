@@ -55,11 +55,40 @@ class ActionTests(IsolatedAsyncioTestCase):
     async def test_compact_never_dispatches_unapproved_operations(self):
         for result in (dict(intent='memory', terms=['anything']), dict(intent='directions', destination='A'),
                        dict(intent='weather', places=[]), dict(intent='activity', limit=-1),
+                       dict(intent='activity', group_by='count', limit=4),
                        dict(intent='reminder', title='test', due=None), ['weather']):
             with self.subTest(result=result):
                 self.assertEqual(await self.actions.predict_lookup(
                     self.lookup_http(result), [dict(role='user', content='query')]), {})
         self.assertFalse(self.trial.db.execute('SELECT 1 FROM fish_navigation').fetchone())
+
+    async def test_weather_summary_requires_complete_coverage(self):
+        base = dict(intent='weather', places=['Bergen'], period='tomorrow',
+                    question='Resolved question', metrics=['rain_probability'],
+                    time_detail=None, units=None)
+        for changes, expected in (
+            ({}, 'rain'), (dict(metrics=['high', 'low']), 'forecast'),
+            (dict(period='now', metrics=['temperature']), 'forecast'),
+            (dict(period='tonight', metrics=['jacket']), 'jacket'),
+            (dict(metrics=['temperature'], period='now', units='Celsius'), None),
+            (dict(time_detail='afternoon'), None), (dict(period='custom'), None),
+            (dict(metrics=['rain_probability', 'precipitation_timing']), None),
+            (dict(metrics=['high'], period='tonight'), None),
+            (dict(metrics=['low'], places=['Bergen', 'Oslo']), None),
+            (dict(metrics=[], summary=dict(period='tomorrow', question='rain')), None),
+            (dict(metrics=[{}]), None), (dict(units=''), None),
+        ):
+            with self.subTest(changes=changes):
+                result = await self.actions.predict_lookup(
+                    self.lookup_http(base | changes), [dict(role='user', content='query')], strict=True)
+                self.assertEqual(result['question'], base['question'])
+                self.assertEqual(result.get('summary', {}).get('question'), expected)
+                self.assertNotIn('metrics', result)
+        for field in ('units', 'time_detail', 'metrics', 'period'):
+            request = {k: v for k, v in base.items() if k != field}
+            result = await self.actions.predict_lookup(
+                self.lookup_http(request), [dict(role='user', content='query')], strict=True)
+            self.assertNotIn('summary', result)
 
     async def test_compact_correction_uses_full_route(self):
         self.heard()
@@ -85,6 +114,25 @@ class ActionTests(IsolatedAsyncioTestCase):
             await self.actions.handle(self.device, finalize, delegated=True, caption=' What did I save')
         self.assertEqual(self.actions.live_tool, 'memory')
         model.assert_awaited_once()
+
+    def test_parallel_budget_accounts_for_transcription(self):
+        from live_actions import lookup_wait
+        self.assertEqual(lookup_wait(.4), .9)
+        self.assertAlmostEqual(lookup_wait(.8), .7)
+        self.assertEqual(lookup_wait(2), .15)
+
+    async def test_fast_transcription_can_reuse_later_compact_result(self):
+        self.heard()
+        async def predict(*args):
+            await asyncio.sleep(.63)
+            return dict(intent='weather', places=['Taipei'], question='Forecast?')
+        with patch.object(self.actions, 'predict_lookup', side_effect=predict), \
+             patch.object(self.trial, 'navigation_delivery', return_value='received'), \
+             patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, AsyncMock(return_value='Weather in Taipei?'),
+                                      caption='Weather in Taipei', http=MagicMock())
+        full.assert_not_called()
+        self.device.send_json.assert_awaited_once()
 
     async def test_slow_matching_read_uses_final_words_and_spoken_context(self):
         self.heard()

@@ -51,13 +51,45 @@ Inherit place, time and topic from context if the owner changes only one. Includ
 Route out-of-range weather requests to weather so it can explain coverage. Use current location when the
 owner asks about local conditions during an outing. Ask if the requested place cannot be grounded."""
 
-LOOKUP_WEATHER = """For current or forecast weather use only this form:
-{"intent":"weather","places":[null],"question":"full resolved question"}.
+LOOKUP_WEATHER = """Only for requests for real observations or forecasts, including detailed weather data and units, use
+{"intent":"weather","places":[null],"question":"full resolved question","units":null,"time_detail":null,"period":"now","metrics":["conditions"]}.
 Use one or two entries in places, null for current location or a geocodable place string.
+Scientific explanations or general knowledge require intent none.
 Resolve location and time from context. Carry all requested details into the question.
-For a single location requiring ONLY a standard forecast, rain or jacket summary, optionally
-include "summary":{"period":"now","question":"forecast"}. Period must be now, today, tonight,
-tomorrow or weekend. Summary question must be forecast, rain or jacket. Otherwise omit summary."""
+Set time_detail to null for whole supported periods including tonight. Extract narrower times into time_detail.
+Then classify the time scope as now, today, tonight, tomorrow, weekend or custom.
+Use custom for a specific hour, part of a day other than tonight, multiple periods or any other scope.
+List every requested metric. Use conditions for general forecast, temperature for actual temperature,
+high, low, rain_probability for likelihood of rain, jacket for jacket advice. Use descriptive metric
+names for all other data such as precipitation_timing, wind_chill, humidity, feels_like, wind_speed.
+Extract requested units in units, otherwise null. Never drop details."""
+
+
+def compact_weather(value):
+    """Map requested data to the complete outputs supported by VoiceForecast.spoken."""
+    request = {key: value.get(key) for key in ('intent', 'places', 'question')}
+    period, metrics = value.get('period'), value.get('metrics')
+    if not isinstance(metrics, list) or not metrics or not all(isinstance(m, str) for m in metrics):
+        return request
+    forecast = {
+        'now': {'conditions', 'temperature'},
+        'tonight': {'conditions', 'low'},
+        'today': {'conditions', 'high', 'low'},
+        'tomorrow': {'conditions', 'high', 'low'},
+        'weekend': {'conditions', 'high', 'low'},
+    }
+    if (value.get("time_detail", True) is not None or value.get("units", True) is not None
+            or not isinstance(period, str) or period not in forecast):
+        return request
+    outputs = {'forecast': forecast[period], 'jacket': {'jacket'}}
+    if period != 'now':
+        outputs['rain'] = {'rain_probability'}
+    for question, available in outputs.items():
+        if set(metrics) <= available:
+            request['summary'] = {'period': period, 'question': question}
+            break
+    return request
+
 
 LIGHT_WRITE_SCOPE = """For a lighting write, first emit "requested_action" as the operation explicitly
 authorized by the owner, before emitting the plan's "action" and "entities". The two operations must
