@@ -3,6 +3,7 @@
 The existing device API and native Hermes API remain private. Callback identities
 are minted locally; provider retries attach to one persisted native execution.
 """
+from contextlib import asynccontextmanager
 from datetime import datetime
 import asyncio,hmac,json,secrets,sqlite3,time,uuid,re
 from pathlib import Path
@@ -11,6 +12,7 @@ import fish_handoffs
 import quick_voice
 import voice_actions
 import live_context
+from voice_capabilities import Handler
 import voice_tasks
 from urllib.parse import urlsplit
 from aiohttp import web,ClientError,ClientSession,ClientTimeout
@@ -162,6 +164,15 @@ async def ask_model(http, config, question, timeout):
 
 
 PHONE_VERDICTS = ('weather', 'lights', *REMINDER_KINDS)
+
+
+@asynccontextmanager
+async def routing_session(shared):
+    if shared is not None:
+        yield shared
+    else:
+        async with ClientSession() as session:
+            yield session
 
 
 class FishTrial:
@@ -883,7 +894,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                             (sid, key, owner, readback, json.dumps(envelope), time.time()+120))
             return {'intent': 'handoff_reply', 'text': readback}
 
-    async def classify_navigation(self, sid, digest, history, arrived, weather_enabled=False, reminder_enabled=False, lights_enabled=False, contextual=False):
+    async def classify_navigation(self, sid, digest, history, arrived, weather_enabled=False, reminder_enabled=False, lights_enabled=False, contextual=False, live_catalog=None, shared_http=None):
         """The model reads the owner's meaning. Failure means an ordinary turn."""
         options=self.navigation_options(sid)
         # Earlier turns are context and may be shortened. The latest owner
@@ -893,7 +904,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         if weather_enabled:
             prompt += '\n'+WEATHER_INTENT_PROMPT
         context = {'conversation':earlier,'pending_options':options,'latest_owner_turn':history[-1]['content']}
-        handoffs = self.handoffs_enabled(sid)
+        handoffs = live_catalog is None and self.handoffs_enabled(sid)
         pending_task = self.pending_handoff(sid, digest, history) if handoffs else None
         project_options = {}
         project_names = {}
@@ -947,18 +958,19 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                 for action in reversed(actions) if action['intent'] in ('weather', 'directions', 'clarify')
             ]
             context['verified_reminder'] = prior
-            live = self.db.execute("SELECT 1 FROM fish_sessions WHERE id=? AND native_id LIKE 'live-%'",
-                                   (sid,)).fetchone()
-            question = voice_actions.action_question(context, reminder=reminder_enabled,
-                                                     weather=weather_enabled, lights=lights_enabled,
-                                                     lights_prompt=LIGHTS_INTENT_PROMPT,
-                                                     handoffs=live_context.ROUTING if live else (fish_handoffs.TASK_PROMPT if handoffs else ''))
+            if live_catalog is not None:
+                question = live_catalog.prompt() + '\n\n' + json.dumps(context, ensure_ascii=False, separators=(',', ':'))
+            else:
+                question = voice_actions.action_question(context, reminder=reminder_enabled,
+                                                         weather=weather_enabled, lights=lights_enabled,
+                                                         lights_prompt=LIGHTS_INTENT_PROMPT,
+                                                         handoffs=fish_handoffs.TASK_PROMPT if handoffs else '')
         else:
             if handoffs:
                 prompt += '\n'+fish_handoffs.TASK_PROMPT
             question=prompt+'\n\n'+json.dumps(context,ensure_ascii=False)
         try:
-            async with ClientSession() as http:
+            async with routing_session(shared_http) as http:
                 timeout = float(self.config.get('FISH_NAVIGATION_SECONDS', 3))
                 if contextual:
                     timeout = max(.1, min(5.75, arrived + 6.25 - time.time()))
@@ -966,14 +978,17 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
                     timeout = max(timeout, 4.25)
                 content = await ask_model(http, self.config, question, timeout)
                 value = model_json(content) or {}
+                operation = live_catalog.get(value.get('intent')) if live_catalog else None
                 if handoffs and value.get('intent') in ('handoff', 'handoff_confirm', 'handoff_cancel', 'consult'):
                     intent = fish_handoffs.interpret_handoff(value, project_options, pending_task)
                     if intent['intent'] == 'handoff' and intent['route'] == 't3':
                         intent['project_name'] = project_names.get(intent['project_id'] or voice_tasks.DEFAULT_T3_PROJECT)
-                elif contextual and live and value.get('intent') in (*live_context.READS, 'draft', 'analysis', 'cancel_analysis'):
+                elif live_catalog is not None and not operation:
+                    intent = {'intent': 'unavailable'}
+                elif operation and operation.handler not in (Handler.PHONE, Handler.REPLY):
                     # Never offer a read or draft as an executable phone action.
                     intent = {'intent': 'none', 'live_tool': value['intent']}
-                    if value['intent'] in live_context.READS:
+                    if operation.handler is Handler.SEARCH:
                         intent['search'] = live_context.query(value)
                 elif contextual:
                     intent = voice_actions.validate_action(
@@ -994,6 +1009,13 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             intent={'intent':'unavailable' if contextual else 'none'}
         if handoffs:
             intent = self.resolve_handoff(sid, digest, history, intent, pending_task)
+        if digest is None:
+            # Speculation is limited to Live, with handoffs disabled. No
+            # pending row, dispatch, receipt, or owner cursor exists yet.
+            return intent
+        return self.save_navigation(sid, digest, intent, arrived, lights_enabled, contextual)
+
+    def save_navigation(self, sid, digest, intent, arrived, lights_enabled, contextual):
         # Turns are ordered by when they arrived, not by when the model
         # answered: a slow verdict never overrides a later turn.
         later=self.db.execute('SELECT 1 FROM fish_navigation WHERE session=? AND rowid>(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?)',(sid,sid,digest)).fetchone()
@@ -1008,7 +1030,7 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
         self.db.commit()
         return intent
 
-    async def navigation_turn(self, sid, digest, history, weather_enabled=False, reminder_enabled=False, lights_enabled=False, contextual=False):
+    async def navigation_turn(self, sid, digest, history, weather_enabled=False, reminder_enabled=False, lights_enabled=False, contextual=False, live_catalog=None, shared_http=None, prediction=None):
         saved=self.db.execute('SELECT intent,created FROM fish_navigation WHERE session=? AND digest=?',(sid,digest)).fetchone()
         if saved and saved[0]:return json.loads(saved[0])
         key=(sid,digest)
@@ -1019,7 +1041,13 @@ CREATE TABLE IF NOT EXISTS fish_pending_handoff (
             arrived=saved[1] if saved else time.time()
             self.db.execute("INSERT OR IGNORE INTO fish_navigation(session,digest,created,state) VALUES(?,?,?,'pending')",(sid,digest,arrived))
             self.db.execute("UPDATE fish_navigation SET state='superseded' WHERE session=? AND state IN ('waiting','answered') AND rowid<(SELECT rowid FROM fish_navigation WHERE session=? AND digest=?)",(sid,sid,digest));self.db.commit()
-            self.intents[key]=asyncio.create_task(self.classify_navigation(sid,digest,history,arrived,weather_enabled,reminder_enabled,lights_enabled,contextual))
+            if prediction is not None and live_catalog:
+                operation = live_catalog.resolve(prediction)
+                if operation and operation.handler is Handler.SEARCH and operation.read_only:
+                    return self.save_navigation(sid, digest, prediction, arrived, lights_enabled, contextual)
+            self.intents[key]=asyncio.create_task(self.classify_navigation(
+                sid,digest,history,arrived,weather_enabled,reminder_enabled,lights_enabled,
+                contextual,live_catalog,shared_http))
         return await asyncio.shield(self.intents[key])
 
     async def navigation_delivery(self, sid, digest, undelivered=NAVIGATION_UNDELIVERED):

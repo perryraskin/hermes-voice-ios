@@ -123,3 +123,42 @@ class Events:
             return True
         self.replay = list(reversed(output[1:] + priority))
         return False
+
+
+class ReplyCheck:
+    """At most one speculative text-only check per turn. Never dispatch tools here."""
+
+    def __init__(self, check):
+        self.check = check
+        self.pending = None
+        self.key = None
+        self.attempted = False
+
+    def prepare(self, key):
+        if not self.attempted:
+            self.attempted = True
+            self.key = key
+            self.pending = asyncio.create_task(self.check())
+
+    async def discard(self, *, reset=False):
+        task, self.pending = self.pending, None
+        self.key = None
+        if reset:
+            self.attempted = False
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def decide(self, key):
+        started = time.monotonic()
+        hit = self.pending is not None and self.key == key
+        self.attempted = True
+        if hit:
+            task, self.pending = self.pending, None
+            result = await task
+        else:
+            await self.discard()
+            result = await self.check()
+        LOG.info('live reply check reused=%s wait_ms=%d verify=%s',
+                 hit, round((time.monotonic() - started) * 1000), result)
+        return result

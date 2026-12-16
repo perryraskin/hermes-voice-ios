@@ -1,6 +1,7 @@
 """Finalized GPT Live microphone turns for the authenticated iPhone action handlers."""
 import asyncio
 import logging
+import re
 import secrets
 import time
 from array import array
@@ -8,11 +9,19 @@ from collections import deque
 
 from aiohttp import ClientError, ClientConnectionError, ClientResponseError
 
-from live_context import READS
+from live_context import host_capabilities
+from voice_capabilities import Catalog, Handler
+from voice_actions import phone_capabilities
 from voice_actions import timezone
 
 
 LOG = logging.getLogger('hermes.voice.requests')
+
+
+def caption_key(text):
+    # Ignore sentence separators only at word boundaries. Preserve decimal
+    # points, hyphens, identifiers, negations and every spoken word.
+    return re.sub(r'[.,?!]+(?=\s|$)', '', ' '.join(text.split())).casefold()
 
 
 class Recording:
@@ -58,7 +67,9 @@ class Recording:
             self.failure = 'too_long'
             self.revision += 1
 
-    async def finish(self):
+    async def finish(self, *, delegated=False):
+        stable_since = time.monotonic()
+        observed = self.turn_revision
         for _ in range(40):
             if self.invalid:
                 break
@@ -69,14 +80,33 @@ class Recording:
                 # deciding. Keep the entire recording, including later noise.
                 # The sentinel prevents this capture authorizing any write.
                 return bytes(self.pcm), None
+            if observed != self.turn_revision:
+                observed, stable_since = self.turn_revision, time.monotonic()
+            if delegated and self.voiced >= 4800 and time.monotonic() - stable_since >= .55:
+                # Upstream detected an endpoint but ambient sound never fell
+                # below the mic threshold. Keep every sample for transcription.
+                # No revision token means this can never authorize a write.
+                LOG.info('live endpoint=delegation read_only=True quiet_ms=%d', self.quiet // 48)
+                return bytes(self.pcm), None
             await asyncio.sleep(.05)
         self.failure = self.failure or ('too_short' if self.voiced < 4800 else 'no_quiet_end')
         raise ValueError('Incomplete microphone turn')
 
 
+def capabilities(trial, *, proposals=False):
+    return Catalog([
+        *phone_capabilities(lights=trial.lights.ready),
+        *host_capabilities(activity=trial.config.get('VOICE_DIRECT_T3_ENABLED') is True,
+                           proposals=proposals),
+    ])
+
+
 class LiveActions:
-    def __init__(self, trial, zone, *, pipeline="jarvis"):
+    def __init__(self, trial, zone, *, pipeline="jarvis", catalog=None):
         self.pipeline = pipeline
+        self.catalog = catalog or capabilities(trial)
+        self.operation = None
+        self.sealed_revision = None
         local = timezone(zone)
         if not local:
             raise ValueError('Missing device time zone')
@@ -89,7 +119,6 @@ class LiveActions:
         self.recording = Recording()
         self.history = deque(maxlen=6)
         self.number = 0
-        self.followup_until = 0
         self.active = None
         self.lights = trial.lights.ready
         with trial.db:
@@ -123,19 +152,38 @@ class LiveActions:
         with self.trial.db:
             self.trial.db.execute('UPDATE fish_sessions SET ended=1 WHERE id=?', (self.sid,))
 
-    async def handle(self, device, finalize):
-        """None means a conversational turn. Empty means the phone owns the response."""
+    async def handle(self, device, finalize, *, delegated=False, caption='', http=None, latest_caption=None):
         started = time.monotonic()
-        self.superseded = False
-        recording = self.recording
+        self.sealed_revision = None
         try:
-            pcm, revision = await recording.finish()
+            pcm, revision = await self.recording.finish(delegated=delegated)
         except ValueError:
+            recording = self.recording
             LOG.info('live verification failed voice=%s stage=capture reason=%s voiced_ms=%d quiet_ms=%d',
                      self.pipeline, recording.failure, recording.voiced // 48, recording.quiet // 48)
+            self.superseded = False
             if recording.failure == 'no_quiet_end':
                 return "I couldn't tell where you stopped speaking. Please repeat that and pause at the end."
             return "I couldn't verify the complete recording. Could you repeat that?"
+        if latest_caption is not None:
+            caption = latest_caption()
+        prediction = None
+        if delegated and caption and self.trial.config.get('LIVE_PARALLEL_LOOKUP', True) is True:
+            history = [*self.history, {'role': 'user', 'content': caption}]
+            prediction = asyncio.create_task(self.trial.classify_navigation(
+                self.sid, None, history, time.time(), weather_enabled=True, reminder_enabled=True,
+                lights_enabled=self.lights, contextual=True, live_catalog=self.catalog, shared_http=http))
+        try:
+            return await self._handle(device, finalize, pcm, revision, caption, prediction, http, started)
+        finally:
+            if prediction is not None:
+                prediction.cancel()
+                await asyncio.gather(prediction, return_exceptions=True)
+
+    async def _handle(self, device, finalize, pcm, revision, caption, prediction, http, started):
+        """None means a conversational turn. Empty means the phone owns the response."""
+        self.superseded = False
+        recording = self.recording
         turn_revision = recording.turn_revision
         captured = time.monotonic()
         for attempt in range(2):
@@ -155,6 +203,26 @@ class LiveActions:
             self.superseded = True
             return ''
         transcribed = time.monotonic()
+        candidate = None
+        if prediction is not None:
+            # Preserve internal punctuation, numbers, corrections and negations.
+            # Even a match is usable only for a validated host lookup.
+            if caption_key(caption) == caption_key(text):
+                # Bound the added wait on a miss. A slow prediction must
+                # never consume the whole normal routing deadline.
+                done, _ = await asyncio.wait({prediction}, timeout=.25)
+                result = prediction.result() if done else {}
+                if not done:
+                    prediction.cancel()
+                op = self.catalog.resolve(result)
+                if op and op.handler is Handler.SEARCH and op.read_only:
+                    candidate = result
+            else:
+                prediction.cancel()
+            LOG.info('live parallel lookup reused=%s', candidate is not None)
+            if recording.invalid or turn_revision != recording.turn_revision:
+                self.superseded = True
+                return ''
         digest = secrets.token_hex(32)
         self.number += 1
         if not self.trial.note_owner_turn(self.sid, digest, self.number, time.time()):
@@ -163,13 +231,17 @@ class LiveActions:
         turn = {'role': 'user', 'content': text}
         verdict = await self.trial.navigation_turn(self.sid, digest, [*self.history, turn],
                                                    weather_enabled=True, reminder_enabled=True,
-                                                   lights_enabled=self.lights, contextual=True)
+                                                   lights_enabled=self.lights, contextual=True, live_catalog=self.catalog,
+                                                   shared_http=http, prediction=candidate)
         # The microphone stays open during the network round trip. A loud
         # frame alone cannot distinguish background noise from a correction.
         # Only finalized, read-only requests can tolerate that ambiguity.
         kind = verdict['intent']
-        read_only = (kind == 'weather' or
-                     (kind == 'none' and verdict.get('live_tool') in (*READS, 'analysis', None)))
+        operation = self.catalog.resolve(verdict)
+        if operation is None:
+            self.invalidate()
+            return "I couldn't verify that operation."
+        read_only = operation.read_only
         changed = (recording.invalid or turn_revision != recording.turn_revision or
                    (not read_only and revision != recording.revision))
         if revision != recording.revision or changed:
@@ -180,6 +252,11 @@ class LiveActions:
             self.superseded = changed
             self.invalidate()
             return ''
+        # The verdict is bound to this recording. From here onward the mic
+        # belongs to the next turn, including while waiting on a phone receipt.
+        recording.reset()
+        self.sealed_revision = recording.turn_revision
+        self.operation = operation
         self.history.append(turn)
         self.live_tool = verdict.get('live_tool')
         self.search = verdict.get('search', {})
@@ -191,9 +268,7 @@ class LiveActions:
             'route_ms': round((time.monotonic()-transcribed)*1000)
         })
         if kind == 'none':
-            self.followup_until = 0
             return None
-        self.followup_until = time.monotonic() + 45
         if kind == 'clarify':
             return verdict['question']
         if kind == 'unavailable':
@@ -205,9 +280,9 @@ class LiveActions:
         await device.send_json({'type': 'action.final', 'id': digest, 'text': text})
         failure = await self.trial.navigation_delivery(self.sid, digest,
                                                        "I couldn't reach the phone for that request.")
-        if failure or kind in ('directions', 'choice', 'cancel'):
+        if failure or not operation.receipt_seconds:
             return failure
-        deadline = time.monotonic() + (25 if kind == 'weather' else 10)
+        deadline = time.monotonic() + operation.receipt_seconds
         while self.active == digest and time.monotonic() < deadline:
             result = self.trial.db.execute('SELECT status,response FROM fish_runs WHERE session=? AND digest=?',
                                            (self.sid, digest)).fetchone()

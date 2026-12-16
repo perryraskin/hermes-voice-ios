@@ -3,7 +3,8 @@ from datetime import datetime, timezone as utc_timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import json
 
-from voice_lights import validate_plan
+from voice_capabilities import Capability, Effect, Handler
+from voice_lights import validate_plan, LIGHTS_INTENT_PROMPT
 from voice_weather import parse_weather_intent
 
 
@@ -175,3 +176,21 @@ def action_question(context, *, reminder, weather, lights, lights_prompt, handof
     if handoffs:
         prompts.append(handoffs)
     return '\n\n'.join(prompts) + '\n\n' + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+
+
+def phone_capabilities(*, lights):
+    # The Live iPhone protocol always offers Maps, Reminders and Weather.
+    # Device permission and result receipts remain authoritative.
+    yield Capability('none', Handler.REPLY, Effect.REPLY, routing=ROUTE_PROMPT)
+    yield Capability('clarify', Handler.REPLY, Effect.REPLY)
+    yield Capability('unavailable', Handler.REPLY, Effect.REPLY)
+    yield Capability('directions', Handler.PHONE, Effect.CHANGE, 'driving directions and destination choices')
+    yield Capability('choice', Handler.PHONE, Effect.CHANGE)
+    yield Capability('cancel', Handler.PHONE, Effect.CHANGE)
+    yield Capability('reminder', Handler.PHONE, Effect.COMMIT, 'Apple Reminders', REMINDER_PROMPT, receipt_seconds=10)
+    yield Capability('reminder_unsupported', Handler.PHONE, Effect.REPLY, receipt_seconds=10)
+    yield Capability('weather', Handler.PHONE, Effect.READ, 'weather and forecasts', WEATHER_PROMPT,
+                     receipt_seconds=25)
+    if lights:
+        yield Capability('lights', Handler.PHONE, Effect.CHANGE, 'home lights',
+                         LIGHTS_INTENT_PROMPT + '\n' + LIGHT_WRITE_SCOPE, receipt_seconds=10)

@@ -11,7 +11,7 @@ import gpt_live
 import jarvis
 from app import create_app
 from fish_trial import FishTrial
-from live_actions import LiveActions
+from live_actions import LiveActions, capabilities
 
 VOICE = b'\x00\x04' * 4800
 QUIET = bytes(28000)
@@ -21,7 +21,7 @@ class ActionTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.trial = FishTrial({'FISH_TRIAL_DB': ':memory:'})
         self.addCleanup(self.trial.db.close)
-        self.actions = LiveActions(self.trial, 'America/New_York')
+        self.actions = LiveActions(self.trial, 'America/New_York', catalog=capabilities(self.trial, proposals=True))
         self.addCleanup(self.actions.close)
         self.device = AsyncMock()
         self.recording = self.actions.recording
@@ -29,6 +29,43 @@ class ActionTests(IsolatedAsyncioTestCase):
     def heard(self):
         self.recording.append(VOICE, 1)
         self.recording.append(QUIET, 2)
+
+    async def test_lookup_prediction_has_no_side_effect_before_final(self):
+        self.heard()
+        started = asyncio.Event()
+        async def predict(*args):
+            started.set()
+            return '{"intent":"memory"}'
+        async def finalize(pcm):
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertFalse(self.trial.db.execute("SELECT 1 FROM fish_navigation").fetchone())
+            self.device.send_json.assert_not_awaited()
+            return 'What did I save?'
+        with patch('fish_trial.ask_model', side_effect=predict) as model:
+            await self.actions.handle(self.device, finalize, delegated=True, caption=' What did I save')
+        self.assertEqual(self.actions.live_tool, 'memory')
+        model.assert_awaited_once()
+
+    async def test_late_correction_discards_prediction(self):
+        self.heard()
+        async def finalize(pcm):
+            await asyncio.sleep(0)
+            return 'Check my notes, actually never mind.'
+        with patch('fish_trial.ask_model', side_effect=['{"intent":"memory"}', '{"intent":"none"}']) as model:
+            await self.actions.handle(self.device, finalize, delegated=True, caption='Check my notes')
+        self.assertEqual(model.await_count, 2)
+        self.assertIsNone(self.actions.live_tool)
+        self.device.send_json.assert_not_awaited()
+
+    async def test_matching_caption_never_preapproves_phone_action(self):
+        self.heard()
+        with patch('fish_trial.ask_model', side_effect=[
+                '{"intent":"directions","destination":"Park"}', '{"intent":"none"}']) as model:
+            await self.actions.handle(self.device, AsyncMock(return_value='The park'),
+                                      delegated=True, caption='The park')
+        self.assertEqual(model.await_count, 2)
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
 
     async def test_gap_cannot_become_an_action(self):
         self.recording.append(VOICE, 1)
@@ -88,6 +125,23 @@ class ActionTests(IsolatedAsyncioTestCase):
         self.assertTrue(self.actions.superseded)
         self.recording.turn_revision += 1
         self.assertNotEqual(self.recording.turn_revision, self.recording.quiet_turn)
+
+    async def test_delegated_noisy_endpoint_cannot_authorize_write(self):
+        self.recording.append(VOICE, 1)
+        with patch('fish_trial.ask_model', return_value='{"intent":"directions","destination":"park"}'):
+            await self.actions.handle(self.device, AsyncMock(return_value='Go to the park'), delegated=True)
+        self.assertTrue(self.actions.superseded)
+        self.device.send_json.assert_not_awaited()
+        self.assertIsNone(self.trial.offered_phone_verdict(self.actions.sid))
+
+    async def test_delegated_noisy_endpoint_can_read(self):
+        self.recording.append(VOICE, 1)
+        final = AsyncMock(return_value='Check my saved preferences')
+        with patch('fish_trial.ask_model', return_value='{"intent":"memory"}'):
+            self.assertIsNone(await self.actions.handle(self.device, final, delegated=True))
+        final.assert_awaited_once_with(VOICE)
+        self.assertEqual(self.actions.live_tool, 'memory')
+        self.device.send_json.assert_not_awaited()
 
     async def test_noise_cannot_authorize_write(self):
         self.heard()
@@ -182,7 +236,7 @@ class LiveProtocolTests(AioHTTPTestCase):
         return create_app(dict(DEVICE_TOKEN='device', OPENAI_API_KEY='project', HERMES_KEY='hermes',
                                HERMES_URL='http://unused', FISH_API_KEY='fish', FISH_AGENT_ID='agent',
                                FISH_VOICE_ID='jarvis', FISH_CALLBACK_KEY='callback',
-                               ATTENTION_DB=':memory:', FISH_TRIAL_DB=':memory:'))
+                               ATTENTION_DB=':memory:', FISH_TRIAL_DB=':memory:', VOICE_DIRECT_T3_ENABLED=True))
 
     async def test_delegation_routes_final_audio_once_and_speaks_authorized_prompt(self):
         async def live(request):
@@ -198,6 +252,7 @@ class LiveProtocolTests(AioHTTPTestCase):
                 await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
                                         'delegation': {'id': 'd', 'target': 'client'}})
             await socket.send_json({'type': 'session.output_transcript.delta', 'delta': 'Done!', 'end_ms': 200})
+            await socket.receive_json()
             await socket.receive()
             return socket
 
@@ -251,11 +306,19 @@ class LiveProtocolTests(AioHTTPTestCase):
             await socket.send_json({'type': 'session.input_transcript.delta', 'end_ms': 120,
                                     'delta': 'What did we do?'})
             if delegated:
-                await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
-                                        'delegation': {'id': 'd', 'target': 'client'}})
+                # Early offset, then a second ID for the same audio. The first
+                # commentary must be the verified result, never a repeat prompt.
+                for identifier, offset in [('d', 100), ('duplicate', 140)]:
+                    await socket.send_json({'type': 'session.delegation.created', 'offset_ms': offset,
+                                            'delegation': {'id': identifier, 'target': 'client'}})
             else:
                 await socket.send_json({'type': 'session.output_transcript.delta', 'end_ms': 200,
                                         'delta': 'An invented project.'})
+            if delegated:
+                for expected in ('d', 'duplicate'):
+                    ack = await socket.receive_json()
+                    self.assertEqual((ack['type'], ack['delegation_id'], ack['content']),
+                                     ('session.thinking.append', expected, ''))
             result.set_result(await socket.receive_json())
             await socket.receive()
             return socket
@@ -315,6 +378,11 @@ class LiveProtocolTests(AioHTTPTestCase):
                     await socket.send_json({'type': 'session.delegation.created', 'offset_ms': 140,
                                             'delegation': {'id': 'd', 'target': 'client'}})
             await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
+            if delegated:
+                for expected in ('d',):
+                    ack = await socket.receive_json()
+                    self.assertEqual((ack['type'], ack['delegation_id'], ack['content']),
+                                     ('session.thinking.append', expected, ''))
             result.set_result(await socket.receive_json())
             await socket.send_json({'type': 'session.output_audio.delta', 'delta': audio})
             await socket.receive()

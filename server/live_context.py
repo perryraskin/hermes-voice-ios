@@ -8,28 +8,38 @@ import sqlite3
 
 import tiktoken
 
-READ_ROUTING = """Additional read-only tools for GPT Live:
-For work history or task status use {"intent":"activity"}. Search T3 thread metadata.
+from voice_capabilities import Capability, Effect, Handler
+
+ACTIVITY = """For work history or task status use {"intent":"activity"}. Search T3 thread metadata.
 Include optional filters only when requested. Resolve dates from local_clock and timezone.
 Use since and through as inclusive YYYY-MM-DD dates of last update, project as a project
 name fragment, status as the latest run state, terms as a list of alternative keywords
 for titles, and limit only for a user-requested number of results. Set oldest_first true
 for chronological order. For aggregate questions use group_by with one of project, status,
-date or count. For lists of individual tasks omit group_by. Omit terms for broad summaries. Never use the question as a keyword.
-For remembered personal information use {"intent":"memory"} with optional terms for
+date or count. For lists of individual tasks omit group_by. Omit terms for broad summaries. Never use the question as a keyword."""
+MEMORY = """For remembered personal information use {"intent":"memory"} with optional terms for
 relevant facts. Resolve follow-ups from the conversation."""
 
-ROUTING = READ_ROUTING + """
+ANALYSIS = """
 For complex reasoning, planning or a multi-step comparison that needs no external tools use
-{"intent":"analysis"}. For an explicit request to stop that analysis use {"intent":"cancel_analysis"}.
-Use draft for research requiring external tools or an actual assignment, never for pure analysis.
+{"intent":"analysis"}. Never use this for external research or execution."""
+DRAFT = """
 Only use {"intent":"draft"} to propose work for approval when the user requests external
 execution, a separate deliverable or an assignment. Asking Hermes to think or recommend
 something in this conversation is analysis even when it requires significant effort.
 Never draft for questions, hypotheticals, cancellations, acknowledgements or phone actions.
 Use regular phone intents for supported phone actions. Ordinary conversation uses intent none."""
 
-READS = ('activity', 'memory')
+def host_capabilities(*, activity, proposals):
+    if activity:
+        yield Capability('activity', Handler.SEARCH, Effect.READ, 'T3 project activity and status', ACTIVITY)
+    yield Capability('memory', Handler.SEARCH, Effect.READ, 'saved personal information', MEMORY)
+    yield Capability('analysis', Handler.ANALYZE, Effect.READ, 'complex reasoning, comparisons and planning',
+                     ANALYSIS)
+    yield Capability('cancel_analysis', Handler.CANCEL, Effect.CHANGE, 'stopping background analysis',
+                     'For an explicit request to stop the analysis use {"intent":"cancel_analysis"}.')
+    if proposals:
+        yield Capability('draft', Handler.PROPOSE, Effect.PROPOSAL, 'research and task proposals', DRAFT)
 
 
 def query(value):
