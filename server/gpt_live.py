@@ -579,7 +579,9 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     recent.pop()
                 caption = latest_utterance(history, after=last_delegated, cutoff=float('inf'))[1]
                 actions.prepare_read(http, lambda pcm: transcribe(http, config, pcm),
-                                     caption, reference_turns(recent))
+                                     caption, reference_turns(recent),
+                                     latest_caption=lambda: latest_utterance(
+                                         history, after=last_delegated, cutoff=float('inf'))[1])
 
     async def receive_audio():
         silent_bytes = 0
@@ -799,6 +801,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                     # The final text often arrives after the mic has already
                     # gone quiet. Do not wait for another audio packet.
                     if role == 'user' and actions:
+                        if actions.recording.quiet >= PCM_BYTES_PER_SECOND * .4:
+                            actions.recording.pause_caption.set()
                         prepare_reply()
                     if not speech or role == 'user':
                         await device.send_json({'type': 'live_' + role + '_caption', 'text': delta})
@@ -877,6 +881,16 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             started = time.monotonic()
             version = capture_version
             revision = actions.recording.turn_revision
+            if (started - suppressed_at < .18 and config.get('LIVE_STOP_OVERLAP', True) is True
+                    and not muted and not upstream.closed and turn):
+                # An instruction can interrupt ongoing native speech. A request
+                # is not proof it stopped, so still observe the actual boundary.
+                await upstream.send_json({
+                    'type': 'session.instructions.append', 'event_id': str(uuid.uuid4()),
+                    'delegation_id': identifier,
+                    'content': 'Stop speaking now. Wait silently for the imminent verified result. '
+                               'Resume normal conversation when that result or the next user turn arrives.'})
+                log.info('live requested interruption of suppressed speech')
             # A timeout cannot establish a speech boundary. New speech,
             # mute and disconnect independently cancel this wait.
             while True:

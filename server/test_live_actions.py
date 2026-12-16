@@ -139,6 +139,114 @@ class ActionTests(IsolatedAsyncioTestCase):
         finalize.assert_awaited_once()
         self.assertEqual(self.actions.live_tool, 'analysis')
 
+    async def test_early_lookup_starts_while_audio_pending(self):
+        self.heard()
+        started = asyncio.Event()
+        transcript = asyncio.Future()
+        async def pending(pcm):
+            return await transcript
+        async def predict(http, history):
+            self.assertEqual(history[-1]['content'], 'Compare both')
+            started.set()
+            return dict(intent='none', live_tool='analysis')
+        with patch.object(self.actions, 'predict_lookup', predict):
+            self.actions.prepare_read(object(), pending,
+                                      'Compare', [], latest_caption=lambda: 'Compare both')
+            await asyncio.sleep(0)
+            self.assertFalse(started.is_set())
+            self.recording.pause_caption.set()
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertFalse(transcript.done())
+            transcript.set_result('Compare both')
+            await self.actions.handle(self.device, AsyncMock(), caption='Compare both', http=object())
+        self.assertEqual(self.actions.live_tool, 'analysis')
+
+    async def test_changed_caption_discards_finished_prediction(self):
+        self.heard()
+        finalize = AsyncMock(return_value='Compare both')
+        with patch.object(self.actions, 'predict_lookup', side_effect=[
+                dict(intent='none', live_tool='memory', search={}),
+                dict(intent='none', live_tool='analysis')]) as predict:
+            self.recording.pause_caption.set()
+            ready = asyncio.Event()
+            async def late(pcm):
+                await ready.wait()
+                return await finalize(pcm)
+            self.actions.prepare_read(object(), late, 'Compare', [], latest_caption=lambda: 'Compare')
+            await asyncio.wait_for(self.actions.prepared[-1], 1)
+            ready.set()
+            await self.actions.handle(self.device, finalize, caption='Compare both', http=object())
+        self.assertEqual([call.args[1][-1]['content'] for call in predict.await_args_list],
+                         ['Compare', 'Compare both'])
+        self.assertEqual(self.actions.live_tool, 'analysis')
+        finalize.assert_awaited_once()
+
+    async def test_late_read_wins_but_write_and_tie_require_full_audio(self):
+        for result, tied, expected in [
+            (dict(intent='weather'), False, None),
+            (dict(intent='reminder'), False, 'sealed'),
+            (dict(intent='weather'), True, 'sealed'),
+        ]:
+            completed = asyncio.Event()
+            prediction = asyncio.Future()
+            async def finalize(pcm):
+                try:
+                    prediction.set_result(result)
+                    if not tied:
+                        await asyncio.sleep(.02)
+                    return 'sealed'
+                finally:
+                    completed.set()
+            actual = await self.actions.finish_or_lookup(finalize, b'audio', prediction)
+            self.assertEqual(actual, expected)
+            self.assertTrue(completed.is_set())
+
+    async def test_sealed_read_replaces_every_stale_argument(self):
+        self.heard()
+        async def finalize(pcm):
+            await asyncio.sleep(.01)
+            return 'What is the weather in Lyon?'
+        answers = [dict(intent='weather', places=[city], question=city) for city in ['Paris', 'Lyon']]
+        with patch.object(self.actions, 'predict_lookup', side_effect=answers) as predict, \
+             patch.object(self.trial, 'navigation_delivery', return_value='received'), \
+             patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, finalize, caption='Weather in Paris', http=object())
+        full.assert_not_called()
+        self.assertEqual(predict.await_args.args[1][-1]['content'], 'What is the weather in Lyon?')
+        verdict = json.loads(self.trial.db.execute('SELECT intent FROM fish_navigation').fetchone()[0])
+        self.assertEqual(verdict['places'], ['Lyon'])
+        self.assertNotIn('Paris', str(verdict))
+
+    async def test_unfinished_prediction_requires_agreement_on_operation(self):
+        self.heard()
+        fresh = asyncio.Event()
+        async def predict(http, history):
+            place = history[-1]['content']
+            if place == 'first':
+                await fresh.wait()
+            else:
+                fresh.set()
+            return dict(intent='weather', places=[place], question=place)
+        with patch.object(self.actions, 'predict_lookup', side_effect=predict), \
+             patch.object(self.trial, 'navigation_delivery', return_value='received'), \
+             patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, AsyncMock(return_value='second'), caption='first', http=object())
+        full.assert_not_called()
+        self.assertEqual(json.loads(self.trial.db.execute('SELECT intent FROM fish_navigation').fetchone()[0])['places'],
+                         ['second'])
+
+    async def test_sealed_change_of_intent_requires_full_router(self):
+        self.heard()
+        async def finalize(pcm):
+            await asyncio.sleep(.01)
+            return 'Cancel that'
+        with patch.object(self.actions, 'predict_lookup', side_effect=[
+                dict(intent='weather', places=['Paris'], question='Weather?'), {}]), \
+             patch('fish_trial.ask_model', return_value='{"intent":"none"}') as full:
+            await self.actions.handle(self.device, finalize, caption='Weather in Paris', http=object())
+        self.assertIn('Cancel that', full.await_args.args[2])
+        self.device.send_json.assert_not_awaited()
+
     async def test_early_work_cannot_authorize_a_draft(self):
         self.heard()
         http = self.lookup_http(dict(intent='none'))
@@ -589,6 +697,10 @@ class LiveProtocolTests(AioHTTPTestCase):
     async def test_result_waits_for_unrequested_speech_to_finish(self):
         await self.check_read(True, native=True, overlap=True)
 
+    async def test_passive_overlap_wait_without_interruption(self):
+        self.app['config']['LIVE_STOP_OVERLAP'] = False
+        await self.check_read(True, native=True, overlap=True)
+
     async def check_read(self, delegated, native=False, mute=False, interrupt=None, overlap=False):
         followup = asyncio.get_running_loop().create_future()
         result = asyncio.get_running_loop().create_future()
@@ -624,6 +736,11 @@ class LiveProtocolTests(AioHTTPTestCase):
                     await asyncio.sleep(.1)
                     await socket.send_json(dict(type='session.output_transcript.delta', end_ms=250 + i*100,
                                                 delta='pending'))
+            if overlap and self.app['config'].get('LIVE_STOP_OVERLAP', True):
+                steer = await socket.receive_json()
+                self.assertEqual(steer['type'], 'session.instructions.append')
+                self.assertEqual(steer['delegation_id'], 'd')
+                self.assertTrue(steer['event_id'])
             result.set_result(await socket.receive_json())
             if overlap:
                 self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.46)
