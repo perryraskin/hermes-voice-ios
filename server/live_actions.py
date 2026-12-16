@@ -137,6 +137,8 @@ class LiveActions:
         self.sid = secrets.token_urlsafe(32)
         self.device_id = secrets.token_hex(24)
         self.recording = Recording()
+        self.prepared = None
+        self.prepared_once = False
         self.history = deque(maxlen=6)
         self.number = 0
         self.active = None
@@ -260,6 +262,38 @@ class LiveActions:
                 raise
             return {}
 
+    def prepare_read(self, http, finalize, caption, reference):
+        """Classify the independent transcription while Live finishes its captions."""
+        r = self.recording
+        if (self.prepared_once or not caption or r.invalid or r.voiced < 4800 or r.quiet < 19200
+                or any(self.trial.config.get(k, True) is not True for k in
+                       ('LIVE_EARLY_READ', 'LIVE_PARALLEL_LOOKUP', 'LIVE_COMPACT_LOOKUP'))):
+            return
+        self.prepared_once = True
+        prior = list(reference or self.history)
+        transcript = asyncio.create_task(finalize(bytes(r.pcm)))
+        revision = r.revision
+
+        async def classify():
+            try:
+                text = await asyncio.shield(transcript)
+            except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError, OSError):
+                return {}
+            if r.invalid or r.revision != revision:
+                return {}
+            return await self.predict_lookup(http, [*prior, {'role': 'user', 'content': text}])
+
+        self.prepared = ((revision, prior), time.monotonic(), transcript, asyncio.create_task(classify()))
+
+    async def discard_read(self, *, reset=False):
+        prepared, self.prepared = self.prepared, None
+        if reset:
+            self.prepared_once = False
+        if prepared:
+            for task in prepared[2:]:
+                task.cancel()
+            await asyncio.gather(*prepared[2:], return_exceptions=True)
+
     async def handle(self, device, finalize, *, delegated=False, caption='', http=None, latest_caption=None, reference=None):
         started = time.monotonic()
         self.sealed_revision = None
@@ -280,7 +314,26 @@ class LiveActions:
         # Include ordinary conversation and spoken results in both routing passes.
         # These are references only. The latest owner turn is supplied separately.
         prior = list(reference if reference else self.history)
-        if caption and self.trial.config.get('LIVE_PARALLEL_LOOKUP', True) is True:
+        early = None
+        if self.prepared:
+            key, when, transcript, lookup = self.prepared
+            if compact and caption and revision is not None and key == (revision, prior):
+                self.prepared = None
+                early = (transcript, when, lookup)
+                # If transcription is still running, start the compact lookup
+                # now using the newest caption. Do not run a second classifier.
+                if transcript.done():
+                    prediction = lookup
+                else:
+                    lookup.cancel()
+            else:
+                LOG.info("live early read invalidated audio=%s", key[0] != revision)
+                observed = self.recording.turn_revision
+                await self.discard_read()
+                if observed != self.recording.turn_revision or self.recording.invalid:
+                    self.superseded = True
+                    return ''
+        if prediction is None and caption and self.trial.config.get('LIVE_PARALLEL_LOOKUP', True) is True:
             history = [*prior, {'role': 'user', 'content': caption}]
             if compact:
                 prediction = asyncio.create_task(self.predict_lookup(http, history))
@@ -289,19 +342,48 @@ class LiveActions:
                     self.sid, None, history, time.time(), weather_enabled=True, reminder_enabled=True,
                     lights_enabled=self.lights, contextual=True, live_catalog=self.catalog, shared_http=http))
         try:
-            return await self._handle(device, finalize, pcm, revision, caption, prediction, http, started, prior, compact)
+            return await self._handle(device, finalize, pcm, revision, caption, prediction, http, started, prior, compact, early)
         finally:
+            if early:
+                early[0].cancel()
+                early[2].cancel()
+                await asyncio.gather(early[0], early[2], return_exceptions=True)
             if prediction is not None:
                 prediction.cancel()
                 await asyncio.gather(prediction, return_exceptions=True)
 
-    async def _handle(self, device, finalize, pcm, revision, caption, prediction, http, started, prior, compact):
+    async def _handle(self, device, finalize, pcm, revision, caption, prediction, http, started, prior, compact, early):
         """None means a conversational turn. Empty means the phone owns the response."""
         self.superseded = False
         recording = self.recording
         turn_revision = recording.turn_revision
         captured = time.monotonic()
+        lead_ms = 0
+        prepared_text = None
+        if early:
+            task, when, lookup = early
+            try:
+                proposed = await asyncio.wait_for(task, 1.25)
+                if caption_key(proposed) == caption_key(caption):
+                    done, _ = await asyncio.wait({prediction}, timeout=max(.05, 1.5 - (time.monotonic()-captured)))
+                    if done and self.catalog.reusable_lookup(prediction.result()):
+                        prepared_text = proposed
+                        lead_ms = round((captured - when) * 1000)
+                elif prediction is lookup:
+                    # The prediction is for other words. Never attach it to
+                    # the newly sealed audio, even if it matches the caption.
+                    prediction = None
+            except (ValueError, ClientError, asyncio.TimeoutError, KeyError, TypeError, OSError):
+                if prediction is lookup:
+                    prediction = None
+                LOG.info('live early read fallback transcription')
+            if recording.invalid or turn_revision != recording.turn_revision:
+                self.superseded = True
+                return ''
         for attempt in range(2):
+            if prepared_text is not None:
+                text = prepared_text
+                break
             try:
                 text = await asyncio.wait_for(finalize(pcm), 8 - (time.monotonic() - captured))
                 break
@@ -339,6 +421,10 @@ class LiveActions:
             if recording.invalid or turn_revision != recording.turn_revision:
                 self.superseded = True
                 return ''
+        if prepared_text is not None:
+            if candidate is None:
+                raise RuntimeError('Unverified speculative transcript')
+            LOG.info('live early read lead_ms=%d', lead_ms)
         digest = secrets.token_hex(32)
         self.number += 1
         if not self.trial.note_owner_turn(self.sid, digest, self.number, time.time()):
@@ -380,7 +466,7 @@ class LiveActions:
         self.route_finished = time.monotonic()
         self.trial.report(self.sid, digest, {
             'pipeline': self.pipeline, 'path': self.live_tool or kind, 'lookup_reuse': reuse,
-            'compact_lookup': compact and prediction is not None,
+            'compact_lookup': compact and prediction is not None, 'early_read_ms': lead_ms,
             'capture_ms': round((captured-started)*1000),
             'transcribe_ms': round((transcribed-captured)*1000),
             'final_ms': round((transcribed-started)*1000),

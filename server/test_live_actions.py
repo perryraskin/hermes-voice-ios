@@ -88,6 +88,75 @@ class ActionTests(IsolatedAsyncioTestCase):
                      ('8:45', '8:46'), ('A—B', 'AB'), ('try', 'do not try')]:
             self.assertNotEqual(caption_key(a), caption_key(b))
 
+    async def test_early_read_reuses_matching_work_once(self):
+        self.heard()
+        text = 'Compare two designs'
+        http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))
+        finalize = AsyncMock(return_value=text)
+        for _ in range(3):
+            self.actions.prepare_read(http, finalize, text, [])
+        await asyncio.sleep(.02)
+        self.assertFalse(self.trial.db.execute('SELECT 1 FROM fish_navigation').fetchone())
+        self.recording.append(QUIET, 3)
+        with patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, finalize, caption=text, http=http)
+        full.assert_not_called()
+        finalize.assert_awaited_once()
+        self.assertEqual(self.actions.live_tool, 'analysis')
+        self.device.send_json.assert_not_awaited()
+
+    async def test_late_caption_uses_original_audio_and_fresh_classification(self):
+        self.heard()
+        http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))
+        text = 'Compare both'
+        finalize = AsyncMock(return_value=text)
+        self.actions.prepare_read(http, finalize, 'Compare', [])
+        self.recording.turn_revision += 1
+        self.recording.append(QUIET, 3)
+        self.actions.prepare_read(http, finalize, text, [])
+        with patch('fish_trial.ask_model') as full:
+            await self.actions.handle(self.device, finalize, caption=text, http=http)
+        full.assert_not_called()
+        finalize.assert_awaited_once()
+        self.assertEqual(self.actions.live_tool, 'analysis')
+
+    async def test_early_work_cannot_authorize_a_draft(self):
+        self.heard()
+        http = self.lookup_http(dict(intent='none'))
+        finalize = AsyncMock(side_effect=['First', 'Full audio'])
+        self.actions.prepare_read(http, finalize, 'First', [])
+        await asyncio.sleep(.01)
+        self.recording.append(QUIET, 3)
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}') as full:
+            await self.actions.handle(self.device, finalize, caption='First', http=http)
+        self.assertIn('Full audio', full.await_args.args[2])
+        self.assertEqual(finalize.await_args.args[0], VOICE + QUIET + QUIET)
+
+    async def test_continuation_invalidates_early_audio(self):
+        self.heard()
+        http = self.lookup_http(dict(intent='analysis', delivery='conversation', tools_required=False))
+        finalize = AsyncMock(side_effect=['Compare', 'Compare both'])
+        self.actions.prepare_read(http, finalize, 'Compare', [])
+        await asyncio.sleep(.01)
+        self.recording.append(VOICE, 3)
+        self.recording.append(QUIET, 4)
+        with patch('fish_trial.ask_model', return_value='{"intent":"none"}') as full:
+            await self.actions.handle(self.device, finalize, caption='Compare', http=http)
+        self.assertIn('Compare both', full.await_args.args[2])
+        self.assertEqual(finalize.await_args.args[0], (VOICE + QUIET) * 2)
+
+    async def test_early_read_discard_cancels_both_workers(self):
+        self.heard()
+        async def wait(*args):
+            await asyncio.Future()
+        with patch.object(self.actions, 'predict_lookup', wait):
+            self.actions.prepare_read(None, wait, 'Test', [])
+            tasks = self.actions.prepared[2:]
+            await asyncio.sleep(0)
+            await self.actions.discard_read(reset=True)
+        self.assertTrue(all(t.cancelled() for t in tasks))
+        self.assertFalse(self.actions.prepared_once)
+
     async def test_compact_analysis_requires_conversation_only(self):
         request = dict(intent='analysis', delivery='conversation', tools_required=False)
         for changes in [dict(delivery='assignment'), dict(tools_required=True),

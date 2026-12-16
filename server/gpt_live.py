@@ -570,6 +570,16 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 and not recording.invalid and recording.voiced
                 and recording.quiet >= PCM_BYTES_PER_SECOND * .25):
             reply_check.prepare(recording.turn_revision)
+            if recording.quiet >= PCM_BYTES_PER_SECOND * .4 and not actions.prepared_once:
+                check = reply_check.pending
+                if check and check.done() and not check.cancelled() and not check.exception() and not check.result():
+                    return
+                recent = list(context_history)
+                while recent and recent[-1][0] == 'user':
+                    recent.pop()
+                caption = latest_utterance(history, after=last_delegated, cutoff=float('inf'))[1]
+                actions.prepare_read(http, lambda pcm: transcribe(http, config, pcm),
+                                     caption, reference_turns(recent))
 
     async def receive_audio():
         silent_bytes = 0
@@ -589,6 +599,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 muted = kind == 'mute'
                 await reply_check.discard(reset=True)
                 if actions:
+                    await actions.discard_read(reset=True)
                     actions.recording.reset()
                     actions.invalidate()
                 if muted:
@@ -626,6 +637,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         continue
                     if actions:
                         actions.invalidate()
+                        await actions.discard_read(reset=True)
                         actions.recording.reset()
                     capture_version += 1
                     await reply_check.discard(reset=True)
@@ -722,6 +734,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                         job = asyncio.create_task(route(None, '', '', 0, last_delegated))
                         job_is_assignment = False
                     continue
+                await actions.discard_read(reset=True)
                 actions.recording.reset()
             if kind == 'session.output_audio.delta':
                 if speech or processing_action or (actions and muted):
@@ -1037,6 +1050,7 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
                 actions.sealed_revision = None
                 owner_speaking = next_turn
                 if not next_turn:
+                    await actions.discard_read(reset=True)
                     actions.recording.reset()
                 if speech:
                     speech.allowed.set()
@@ -1083,6 +1097,8 @@ async def relay(device, upstream, http, config, assignment_jobs, *, capture_enab
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         await reply_check.discard()
+        if actions:
+            await actions.discard_read(reset=True)
         if not upstream.closed:
             try:
                 await upstream.send_json({'type': 'session.close'})

@@ -1,5 +1,8 @@
 """Opt-in billable lookup evaluation. Synthetic turns only, no tool execution."""
+import argparse
 import asyncio
+import math
+import random
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -67,7 +70,38 @@ def cases(now):
         yield '', '', text, 'none', None
 
 
+def variants(seed):
+    """Generate new context switches, corrections and unsupported requests without real data."""
+    rng = random.Random(seed)
+    cities = rng.sample(['Boulder', 'Nashville', 'Barcelona', 'Honolulu', 'Phoenix', 'Brisbane',
+                         'Vancouver', 'Detroit', 'Toronto', 'Stockholm', 'Copenhagen', 'Oslo'], 8)
+    for old, new in zip(cities[::2], cities[1::2]):
+        when = rng.choice(('today', 'tomorrow'))
+        event = rng.choice(('sunrise', 'sunset'))
+        yield ('Pick a place to visit.', old + '.', f'When is {event} there {when}? Actually use {new}.',
+               'weather', (new, when, event))
+        yield (f'What is the weather in {old}?', 'Sunny.', f'How humid is it in {new} right now?',
+               'weather', (new, 'now', 'humidity'))
+    for state in rng.sample(['running', 'completed', 'failed', 'interrupted'], 4):
+        project = rng.choice(['Sequoia', 'Prism', 'Delta', 'Orbit'])
+        yield ('', '', f'For project {project}, how many T3 threads have a status of {state}?',
+               'activity', dict(status=state, project=project, group_by='count'))
+        item = rng.choice(['client calls', 'meetings', 'appointments', 'calendar events'])
+        yield (f'Which T3 threads are {state}?', 'Three.', f'How many {item} do I have tomorrow?', 'none', None)
+
+
+def summarize(results):
+    timings = sorted(ms for ok, ms in results)
+    return dict(total=len(results), passed=sum(ok for ok, ms in results),
+                median_ms=statistics.median(timings), p95_ms=timings[math.ceil(len(timings)*.95)-1])
+
+
 async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seed', type=int, help='Add 16 reproducible, varied cases')
+    parser.add_argument('--report', type=Path, help='Write aggregate JSON without transcripts')
+    parser.add_argument('--max-p95-ms', type=int, help='Fail if p95 exceeds this budget')
+    args = parser.parse_args()
     config = json.loads((Path.home() / '.config/hermes-voice/service.json').read_text())
     trial = FishTrial(dict(OPENAI_API_KEY=config['OPENAI_API_KEY'], FISH_TRIAL_DB=':memory:',
                            VOICE_DIRECT_T3_ENABLED=True))
@@ -105,11 +139,16 @@ async def main():
                     print('Mismatch', index, text, expected, args, actual, result.get('search'), result.get('summary'), result.get('places'), result.get('direct_fields'))
                 return passed, elapsed
 
-            results = await asyncio.gather(*(evaluate(i, *row) for i, row in
-                                             enumerate(cases(datetime.now(actions.zone)))))
-            print('Passed', sum(ok for ok, _ in results), '/', len(results),
-                  'median ms', statistics.median(ms for _, ms in results))
-            return int(not all(ok for ok, _ in results))
+            rows = list(cases(datetime.now(actions.zone)))
+            if args.seed is not None:
+                rows.extend(variants(args.seed))
+            results = await asyncio.gather(*(evaluate(i, *row) for i, row in enumerate(rows)))
+            report = dict(summarize(results), seed=args.seed)
+            print(json.dumps(report))
+            if args.report:
+                args.report.write_text(json.dumps(report, indent=2) + '\n')
+            return int(report['passed'] != report['total'] or
+                       (args.max_p95_ms is not None and report['p95_ms'] > args.max_p95_ms))
     finally:
         actions.close()
         trial.db.close()

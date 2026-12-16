@@ -1,5 +1,7 @@
 """Play reviewed test audio into a nearby test phone during one fresh Live call."""
 import argparse
+import json
+import statistics
 import os
 from pathlib import Path
 import re
@@ -31,7 +33,10 @@ def main():
     parser.add_argument('--log', type=Path, default=Path.home() / '.config/hermes-voice/requests.log')
     parser.add_argument('--gap', type=float, default=6, help='Seconds after first audio before the next clip')
     parser.add_argument('--timeout', type=float, default=20)
+    parser.add_argument('--report', type=Path, help='Aggregate timings and clip indexes only')
+    parser.add_argument('--max-ms', type=int, help='Fail after playback if any turn exceeds this budget')
     args = parser.parse_args()
+    timings = []
     if not all(p.is_file() for p in args.clips) or args.gap < 0 or args.timeout <= 0:
         parser.error('Provide readable clips and valid timing settings.')
     with args.log.open() as log:
@@ -48,8 +53,16 @@ def main():
             if sessions[-1] != start:
                 raise SystemExit('Test session changed.')
             subprocess.run([args.player, str(clip.resolve())], check=True, timeout=60)
-            print(f'Clip {i} first host audio {wait_for_audio(log, args.timeout)} ms after last caption', flush=True)
+            elapsed = wait_for_audio(log, args.timeout)
+            timings.append(elapsed)
+            print(f'Clip {i} first host audio {elapsed} ms after last caption', flush=True)
+            if args.report:
+                args.report.write_text(json.dumps(dict(expected=len(args.clips), completed=i,
+                    last_caption_to_first_pcm_ms=timings, median_ms=statistics.median(timings),
+                    max_ms=max(timings)), indent=2) + '\n')
             time.sleep(args.gap)
+    if args.max_ms is not None and max(timings) > args.max_ms:
+        raise SystemExit('Speech latency exceeded budget. Check the transcript.')
     print('Check each input and reply in the phone transcript. Audio timing alone cannot verify correctness.')
 
 
